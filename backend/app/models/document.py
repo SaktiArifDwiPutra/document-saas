@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -313,9 +314,12 @@ class Job(Base):
             name="status",
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
         Index("ix_jobs_workspace_created", "workspace_id", "created_at"),
         Index("ix_jobs_document_created", "document_id", "created_at"),
         Index("ix_jobs_status_created", "status", "created_at"),
+        Index("ix_jobs_status_next_retry", "status", "next_retry_at"),
+        Index("ix_jobs_status_lease_expires", "status", "lease_expires_at"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -346,6 +350,16 @@ class Job(Base):
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, default=3, server_default=text("3"), nullable=False
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     target_document_version_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(
@@ -435,6 +449,15 @@ class WorkflowCallbackEvent(Base):
             "result_status IN ('processed', 'ignored_duplicate', 'rejected')",
             name="result_status",
         ),
+        Index("ix_workflow_callback_events_job_outcome", "job_id", "outcome_id"),
+        Index(
+            "uq_callback_events_processed_outcome",
+            "job_id",
+            "outcome_id",
+            unique=True,
+            sqlite_where=text("result_status = 'processed' AND outcome_id IS NOT NULL"),
+            postgresql_where=text("result_status = 'processed' AND outcome_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -445,6 +468,8 @@ class WorkflowCallbackEvent(Base):
         nullable=False,
     )
     event_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    outcome_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    attempt_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_service: Mapped[str] = mapped_column(String(32), nullable=False)
     event_type: Mapped[str] = mapped_column(String(32), nullable=False)
     received_at: Mapped[datetime] = mapped_column(

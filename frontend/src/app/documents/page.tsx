@@ -25,6 +25,7 @@ import {
   listWorkspaceDocuments,
   MeetingMinutesDraftContent,
   normalizeDraftForEditor,
+  processDocument,
   ReviewFieldStatus,
   updateDocument,
 } from "@/lib/documents";
@@ -648,6 +649,31 @@ export default function DocumentsPage() {
     }
   }
 
+  async function handleRetryProcessing() {
+    if (!accessToken.trim() || !selectedDoc) {
+      return;
+    }
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setRenderBusy(true);
+    try {
+      const processed = await processDocument(accessToken.trim(), selectedDoc.id);
+      await loadDocumentBundle(accessToken.trim(), selectedDoc.id);
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.id === selectedDoc.id ? { ...item, status: processed.document.status } : item,
+        ),
+      );
+      setStatusMessage("Pemrosesan ulang AI telah dijadwalkan.");
+    } catch (error) {
+      setErrorMessage(
+        error instanceof ApiClientError ? error.message : "Gagal menjadwalkan proses ulang dokumen.",
+      );
+    } finally {
+      setRenderBusy(false);
+    }
+  }
+
   async function handleDownloadDocx() {
     if (!accessToken.trim() || !selectedDoc) {
       return;
@@ -831,6 +857,10 @@ export default function DocumentsPage() {
   );
   const eligibleArtifact = selectedDoc?.latest_artifact ?? null;
   const latestRenderJob = selectedDoc?.jobs.find((job) => job.job_type === "docx_render") ?? null;
+  const latestProcessingJob =
+    selectedDoc?.jobs.find(
+      (job) => job.job_type === "ai_generation" || job.job_type === "normalize",
+    ) ?? null;
 
   return (
     <main className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-8 sm:px-6">
@@ -1191,13 +1221,67 @@ export default function DocumentsPage() {
                 )}
 
                 {latestRenderJob && (
-                  <p className="mt-1 text-xs text-slate-600">
-                    Status render terakhir: <strong>{latestRenderJob.status}</strong>
+                  <p className="mt-1 text-xs text-slate-600" data-testid="render-job-status-line">
+                    Status render terakhir: <strong>{latestRenderJob.status}</strong>{" "}
+                    <span>
+                      (Percobaan {Math.max(1, latestRenderJob.attempt_count)}/
+                      {latestRenderJob.max_attempts ?? 3})
+                    </span>
+                    {latestRenderJob.status === "queued" && latestRenderJob.next_retry_at
+                      ? ` · Dijadwalkan ulang pukul ${new Date(
+                          latestRenderJob.next_retry_at,
+                        ).toLocaleTimeString("id-ID")}`
+                      : ""}
                     {latestRenderJob.status === "failed" && latestRenderJob.safe_error_message
                       ? ` — ${latestRenderJob.safe_error_message} (coba ulang tanpa biaya kredit AI tambahan)`
                       : ""}
                   </p>
                 )}
+
+                {latestProcessingJob &&
+                  (selectedDoc.status === "processing" ||
+                    selectedDoc.status === "failed" ||
+                    Boolean(latestProcessingJob.next_retry_at)) && (
+                    <div
+                      data-testid="processing-job-reliability-panel"
+                      className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
+                    >
+                      <div>
+                        <span>
+                          Status pemrosesan AI (<strong>{latestProcessingJob.job_type}</strong>):{" "}
+                          <strong>{latestProcessingJob.status}</strong> · Percobaan{" "}
+                          {Math.max(1, latestProcessingJob.attempt_count)}/
+                          {latestProcessingJob.max_attempts ?? 3}
+                        </span>
+                        {latestProcessingJob.status === "queued" &&
+                        latestProcessingJob.next_retry_at ? (
+                          <span className="ml-1 text-amber-800">
+                            · Dijadwalkan ulang pukul{" "}
+                            {new Date(latestProcessingJob.next_retry_at).toLocaleTimeString(
+                              "id-ID",
+                            )}
+                          </span>
+                        ) : null}
+                        {latestProcessingJob.safe_error_message ? (
+                          <p className="mt-0.5 text-red-700">
+                            {latestProcessingJob.safe_error_message}
+                          </p>
+                        ) : null}
+                      </div>
+                      {selectedDoc.status === "failed" &&
+                      !hasIntactApproval &&
+                      canEditAndApprove ? (
+                        <button
+                          type="button"
+                          disabled={renderBusy}
+                          onClick={() => void handleRetryProcessing()}
+                          className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {renderBusy ? "Memproses..." : "Coba Proses Ulang"}
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
 
                 {lastDownloadUrl && (
                   <p className="mt-1 text-xs">

@@ -1256,5 +1256,153 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
       expect(screen.getByRole("button", { name: "Unduh DOCX" })).toBeEnabled();
     });
   });
+
+  it("displays M9 retry schedule progress and recovery retry action for failed AI jobs", async () => {
+    const failedJob = {
+      id: "job-ai-fail",
+      workspace_id: "ws-m9",
+      document_id: "doc-m9",
+      job_type: "ai_generation",
+      status: "failed",
+      source_bundle_id: "bundle-1",
+      workflow_key: "meeting_minutes_v1",
+      workflow_version: "v1",
+      workflow_provider: "python",
+      attempt_count: 3,
+      max_attempts: 3,
+      next_retry_at: null,
+      started_at: "2026-11-23T09:00:00Z",
+      completed_at: "2026-11-23T09:02:00Z",
+      error_code: "AI_PROVIDER_TIMEOUT",
+      safe_error_message: "Layanan AI melebihi batas waktu setelah 3 percobaan.",
+      created_at: "2026-11-23T09:00:00Z",
+      updated_at: "2026-11-23T09:02:00Z",
+    };
+    const retryingDoc = {
+      id: "doc-m9",
+      workspace_id: "ws-m9",
+      created_by_user_id: "usr-1",
+      document_type: "meeting_minutes",
+      title: "Notulen M9 Reliability",
+      status: "failed",
+      current_version_id: null,
+      selected_template_version_id: null,
+      approved_version_id: null,
+      created_at: "2026-11-23T09:00:00Z",
+      updated_at: "2026-11-23T09:02:00Z",
+      current_version: null,
+      sources_count: 1,
+      jobs: [failedJob],
+      review_readiness: null,
+      latest_artifact: null,
+    };
+
+    let retried = false;
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/me")) {
+        return Promise.resolve(jsonOk({ id: "usr-1", email: "m9@example.com" }));
+      }
+      if (url.includes("/workspaces?") || url.endsWith("/workspaces")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [{ id: "ws-m9", name: "Workspace M9", type: "personal", my_role: "owner" }],
+            total: 1,
+            page: 1,
+            page_size: 20,
+          }),
+        );
+      }
+      if (url.includes("/workspaces/ws-m9/documents")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [{ ...retryingDoc, status: retried ? "processing" : "failed" }],
+            total: 1,
+            page: 1,
+            page_size: 20,
+          }),
+        );
+      }
+      if (url.endsWith("/workspaces/ws-m9/templates")) {
+        return Promise.resolve(jsonOk({ items: [] }));
+      }
+      if (url.endsWith("/documents/doc-m9/process") && init?.method === "POST") {
+        retried = true;
+        return Promise.resolve(
+          jsonOk(
+            {
+              document: { ...retryingDoc, status: "processing" },
+              source_bundle_id: "bundle-2",
+              jobs: [
+                {
+                  ...failedJob,
+                  id: "job-ai-retry",
+                  status: "queued",
+                  attempt_count: 1,
+                  max_attempts: 3,
+                  next_retry_at: "2026-11-23T09:05:00Z",
+                  safe_error_message: null,
+                },
+              ],
+              reservation_id: "res-2",
+              reserved_credits: 2,
+            },
+            202,
+          ),
+        );
+      }
+      if (url.endsWith("/documents/doc-m9")) {
+        return Promise.resolve(
+          jsonOk({
+            ...retryingDoc,
+            status: retried ? "processing" : "failed",
+            jobs: retried
+              ? [
+                  {
+                    ...failedJob,
+                    id: "job-ai-retry",
+                    status: "queued",
+                    attempt_count: 1,
+                    max_attempts: 3,
+                    next_retry_at: "2026-11-23T09:05:00Z",
+                    safe_error_message: null,
+                  },
+                ]
+              : [failedJob],
+          }),
+        );
+      }
+      if (url.endsWith("/documents/doc-m9/sources")) {
+        return Promise.resolve(jsonOk({ items: [], total: 0 }));
+      }
+      if (url.endsWith("/documents/doc-m9/versions")) {
+        return Promise.resolve(jsonOk({ items: [], total: 0 }));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<DocumentsPage />);
+    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
+      target: { value: "tok-m9" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("processing-job-reliability-panel")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Percobaan 3\/3/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Layanan AI melebihi batas waktu setelah 3 percobaan\./i),
+    ).toBeInTheDocument();
+
+    const retryBtn = screen.getByRole("button", { name: "Coba Proses Ulang" });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Dijadwalkan ulang/i)).toBeInTheDocument();
+      expect(screen.getByText(/Percobaan 1\/3/i)).toBeInTheDocument();
+    });
+  });
 });
 

@@ -341,26 +341,39 @@ Never accept a client-supplied object key as proof of ownership.
 
   Method   Endpoint                                     Purpose
   -------- -------------------------------------------- ------------------------------------------
-  GET      `/jobs/{job_id}`                             Get asynchronous job status (`normalize`, `ai_generation`, `docx_render`) and safe progress details
+  GET      `/jobs/{job_id}`                             Get asynchronous job status (`normalize`, `ai_generation`, `docx_render`), retry schedule, leases, and attempt history
   GET      `/workspaces/{workspace_id}/usage`           Usage events
   GET      `/workspaces/{workspace_id}/usage/summary`   Usage summary
 
 The backend exposes individual asynchronous job state (`jobs.status`), which is distinct from overall document lifecycle state (`documents.status`), and never exposes raw provider execution internals.
+
+M9 reliability fields included on `JobResponse`:
+- `max_attempts`, `next_retry_at`, `lease_expires_at`, `last_heartbeat_at`
+- `attempts`: ordered list of `JobAttemptResponse` (`attempt_number`, `provider_execution_id`, `status`, `started_at`, `completed_at`, `error_code`, `safe_metadata`)
+
+Retry and recovery rules:
+- Transient failures (`AI_PROVIDER_TIMEOUT`, `AI_PROVIDER_RATE_LIMIT`, `AI_PROVIDER_ERROR`, `WORKER_UNAVAILABLE`, `WORKER_TIMEOUT`, `WORKER_FAILED`, `RENDER_FAILED`, `STORAGE_TRANSIENT_ERROR`, `JOB_LEASE_EXPIRED`, `TRANSIENT_INFRA_ERROR`) requeue the job with bounded exponential backoff when `attempt_count < max_attempts`, preserving `documents.status` (`processing` or `rendering`) and extending the single active `credit_reservations` hold owned by `ai_generation`.
+- Permanent failures (`INVALID_INPUT`, `UNSUPPORTED_DOCUMENT_TYPE`, `OUTPUT_SCHEMA_INVALID`, `WORKFLOW_CONFIGURATION_ERROR`, `TEMPLATE_INVALID`, `APPROVAL_REQUIRED`, `UPLOAD_REJECTED`, `VALIDATION_ERROR`, `CALLBACK_INVALID`, `INVALID_JOB_STATE`) or retry exhaustion transition the job and document to `failed` and release the single `credit_reservations` hold cleanly once (`docx_render` never touches credits).
+- Terminal failed documents may be explicitly retried by authorized editors/owners via `POST /api/v1/documents/{document_id}/process` (for AI processing) or `POST /api/v1/documents/{document_id}/generate` (when already approved, with zero extra AI credits).
 
 ## 9. Internal Service Endpoints
 
 Internal service endpoints (mounted under `/api/v1`) are not public user APIs. They require short-lived HMAC-SHA256 service authentication and strict schemas.
 
 Approved internal endpoints:
--   `GET /api/v1/internal/source-bundles/{source_bundle_id}` (relative: `/internal/source-bundles/{source_bundle_id}`): Used by n8n to retrieve normalized source data bound to the job's workspace and document (`source_bundle_id`). No public unauthenticated source retrieval is allowed.
+-   `GET /api/v1/internal/source-bundles/{source_bundle_id}` (relative: `/internal/source-bundles/{source_bundle_id}`): Used by n8n or fallback orchestrator to retrieve normalized source data bound to the job's workspace and document (`source_bundle_id`). No public unauthenticated source retrieval is allowed.
 -   `POST /api/v1/internal/workflows/callback` (relative: `/internal/workflows/callback`): Used by the workflow orchestrator (n8n / fallback) to report AI workflow completion or failure.
 -   `POST /api/v1/internal/workers/callback` (relative: `/internal/workers/callback`): Used by the Python Worker to report `normalize` and `docx_render` completion or failure. The Worker never connects directly to PostgreSQL.
+-   `POST /api/v1/internal/jobs/{job_id}/heartbeat` (relative: `/internal/jobs/{job_id}/heartbeat`): Extends `lease_expires_at` when `(attempt_number, external_execution_id)` matches the currently running attempt; returns `409 INVALID_JOB_STATE` if the lease was lost or superseded so the worker aborts and discards output.
+-   `POST /api/v1/internal/jobs/dispatch` (relative: `/internal/jobs/dispatch`): Signed external scheduler trigger claiming due `queued` jobs whose `next_retry_at` has arrived.
+-   `POST /api/v1/internal/jobs/reconcile` (relative: `/internal/jobs/reconcile`): Signed external scheduler trigger sweeping expired running job leases (`JOB_LEASE_EXPIRED`) and stale credit reservations under canonical row locks (`Document -> DocumentVersion -> Job -> CreditWallet -> CreditReservation`).
 
 Security and validation requirements:
 -   **Canonical HMAC-SHA256 Signature:** `HMAC-SHA256(secret, "{timestamp}.{event_id}.{METHOD}.{canonical_path}.{raw_body}")` verified using constant-time comparison (`hmac.compare_digest`), binding uppercase HTTP `METHOD`, exact `canonical_path` (including `source_bundle_id` for `GET` source-bundle retrieval), `timestamp`, `event_id`, and exact `raw_body` (`""` for bodyless `GET` requests, never relying on an empty `raw_body` alone).
 -   **Timestamp Freshness:** Reject requests outside a **5-minute (300-second)** tolerance window.
--   **Replay Protection & Idempotency:** Require a unique `event_id` / idempotency identifier and reject replayed events.
--   **Context & State Validation:** Verify `job_id`, `source_bundle_id` expiration, workspace/document binding, and permitted job state transitions.
+-   **Separated `request_nonce` vs `outcome_id`:** `X-Internal-Event-Id` acts as the unique per-transmission cryptographic `request_nonce` (replayed nonces fail with `409 CALLBACK_INVALID`). Logical retry idempotency uses `outcome_id` (`out:{source}:{job_id}:a{attempt}:{exec_id}:{event_type}`) alongside canonical payload hashing and the partial unique index `uq_callback_events_processed_outcome`.
+-   **Strict Attempt-Scoped Callback Gate:** Active attempt callbacks return `200 processed`; duplicate `outcome_id` deliveries or late `failed` callbacks from superseded attempts return `200 ignored_duplicate` with zero domain/credit mutation; late `completed` callbacks from superseded attempts, post-terminal callbacks, or conflicting `outcome_id` hashes commit a clean `rejected` row in `workflow_callback_events` and return `409`.
+-   **Context & State Validation:** Verify `job_id`, `attempt_number`, `external_execution_id`, `source_bundle_id` expiration, workspace/document binding, and permitted job state transitions.
 -   **Payload Bounds & Logging:** Enforce strict payload size limits and never log secrets or unnecessary raw source text.
 
 Never send end-user login tokens, database credentials, or wallet balances to n8n or Worker.

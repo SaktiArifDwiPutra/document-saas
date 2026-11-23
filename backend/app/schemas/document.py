@@ -340,6 +340,18 @@ class DocumentArtifactResponse(BaseModel):
     created_at: datetime
 
 
+class JobAttemptResponse(BaseModel):
+    """Per-attempt execution telemetry and failure visibility for M9 observability."""
+
+    attempt_number: int
+    provider_execution_id: str | None = None
+    status: Literal["queued", "running", "completed", "failed"]
+    started_at: datetime
+    completed_at: datetime | None = None
+    error_code: str | None = None
+    safe_metadata: dict[str, object] = Field(default_factory=dict)
+
+
 class JobResponse(BaseModel):
     """Safe public representation of an asynchronous job."""
 
@@ -355,12 +367,17 @@ class JobResponse(BaseModel):
     workflow_version: str
     workflow_provider: str
     attempt_count: int
+    max_attempts: int = 3
+    next_retry_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    last_heartbeat_at: datetime | None = None
     started_at: datetime | None
     completed_at: datetime | None
     error_code: str | None
     safe_error_message: str | None
     created_at: datetime
     updated_at: datetime
+    attempts: list[JobAttemptResponse] = Field(default_factory=list)
 
 
 class DocumentSummaryResponse(BaseModel):

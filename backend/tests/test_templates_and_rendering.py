@@ -111,6 +111,7 @@ def _build_m8_app(
     worker_provider_mode: Literal["local", "http"] = "local",
     beta_complimentary_credits: int | None = 10,
     ai_generation_credit_cost: int | None = 2,
+    job_max_attempts: int = 1,
 ) -> tuple[AsyncEngine, FastAPI, Settings, ObjectStorageService]:
     db_file = tmp_path / db_name
     local_dir = tmp_path / "storage_root"
@@ -127,6 +128,7 @@ def _build_m8_app(
         object_storage_mode=object_storage_mode,
         object_storage_local_dir=str(local_dir),
         object_storage_public_base_url="http://testserver",
+        job_max_attempts=job_max_attempts,
         cookie_secure=False,
         rate_limit_register_ip_max=100,
     )

@@ -728,6 +728,36 @@ class CreditService:
         await self._session.commit()
         return tx
 
+    async def extend_reservation_expiry(
+        self,
+        *,
+        workspace_id: UUID,
+        reservation_id: UUID,
+        new_expires_at: datetime,
+        commit: bool = False,
+    ) -> CreditReservation | None:
+        """Extend an active reservation expiry under canonical Wallet -> Reservation lock order."""
+        target_expiry = ensure_utc(new_expires_at)
+        await self._lock_or_create_wallet(workspace_id, actor_user_id=None)
+        reservation = await self._session.scalar(
+            select(CreditReservation)
+            .where(
+                CreditReservation.id == reservation_id,
+                CreditReservation.workspace_id == workspace_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if reservation is None or reservation.status != "reserved":
+            return reservation
+        if ensure_utc(reservation.expires_at) < target_expiry:
+            reservation.expires_at = target_expiry
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
+        return reservation
+
     async def reconcile_stale_reservations(
         self,
         *,

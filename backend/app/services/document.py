@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -37,6 +37,7 @@ from app.models.document import (
     DocumentSource,
     DocumentVersion,
     Job,
+    JobAttempt,
     Template,
     TemplateVersion,
 )
@@ -61,6 +62,7 @@ from app.schemas.document import (
     DownloadDocumentResponse,
     GenerateDocumentRequest,
     GenerateDocumentResponse,
+    JobAttemptResponse,
     JobResponse,
     JobStatus,
     JobType,
@@ -383,7 +385,20 @@ def _to_artifact_response(artifact: DocumentArtifact) -> DocumentArtifactRespons
     )
 
 
-def _to_job_response(job: Job) -> JobResponse:
+def _to_job_attempt_response(attempt: JobAttempt) -> JobAttemptResponse:
+    return JobAttemptResponse(
+        attempt_number=attempt.attempt_number,
+        provider_execution_id=attempt.provider_execution_id,
+        status=cast(Literal["queued", "running", "completed", "failed"], attempt.status),
+        started_at=ensure_utc(attempt.started_at),
+        completed_at=ensure_utc(attempt.completed_at) if attempt.completed_at else None,
+        error_code=attempt.error_code,
+        safe_metadata=dict(attempt.safe_metadata),
+    )
+
+
+def _to_job_response(job: Job, attempts: Sequence[JobAttempt] = ()) -> JobResponse:
+    ordered_attempts = sorted(attempts, key=lambda item: item.attempt_number)
     return JobResponse(
         id=job.id,
         workspace_id=job.workspace_id,
@@ -397,12 +412,17 @@ def _to_job_response(job: Job) -> JobResponse:
         workflow_version=job.workflow_version,
         workflow_provider=job.workflow_provider,
         attempt_count=job.attempt_count,
+        max_attempts=job.max_attempts,
+        next_retry_at=ensure_utc(job.next_retry_at) if job.next_retry_at else None,
+        lease_expires_at=ensure_utc(job.lease_expires_at) if job.lease_expires_at else None,
+        last_heartbeat_at=ensure_utc(job.last_heartbeat_at) if job.last_heartbeat_at else None,
         started_at=ensure_utc(job.started_at) if job.started_at else None,
         completed_at=ensure_utc(job.completed_at) if job.completed_at else None,
         error_code=job.error_code,
         safe_error_message=job.safe_error_message,
         created_at=ensure_utc(job.created_at),
         updated_at=ensure_utc(job.updated_at),
+        attempts=[_to_job_attempt_response(attempt) for attempt in ordered_attempts],
     )
 
 
@@ -435,6 +455,25 @@ class DocumentService:
         self._session = session
         self._settings = settings
         self._storage = storage
+
+    async def _load_attempts_by_job_id(
+        self,
+        job_ids: Sequence[UUID],
+    ) -> dict[UUID, list[JobAttempt]]:
+        if not job_ids:
+            return {}
+        rows = (
+            await self._session.scalars(
+                select(JobAttempt)
+                .where(JobAttempt.job_id.in_(job_ids))
+                .order_by(JobAttempt.attempt_number.asc(), JobAttempt.started_at.asc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        grouped: dict[UUID, list[JobAttempt]] = {}
+        for row in rows:
+            grouped.setdefault(row.job_id, []).append(row)
+        return grouped
 
     async def _validate_selected_template_version(
         self,
@@ -739,6 +778,7 @@ class DocumentService:
                 .order_by(Job.created_at.desc(), Job.id.desc())
             )
         ).all()
+        attempts_by_job = await self._load_attempts_by_job_id([job.id for job in jobs])
         eligible_artifact = await self._find_current_eligible_artifact(
             document=document,
             current_version=current_version,
@@ -755,7 +795,7 @@ class DocumentService:
             **summary.model_dump(),
             current_version=_to_version_response(current_version) if current_version else None,
             sources_count=sources_count,
-            jobs=[_to_job_response(job) for job in jobs],
+            jobs=[_to_job_response(job, attempts_by_job.get(job.id, ())) for job in jobs],
             review_readiness=readiness,
             latest_artifact=_to_artifact_response(eligible_artifact)
             if eligible_artifact is not None
@@ -2039,6 +2079,7 @@ class DocumentService:
                 workflow_version="v1",
                 workflow_provider="python_worker",
                 idempotency_key=f"norm:{run_key}",
+                max_attempts=self._settings.job_max_attempts,
                 created_at=now,
                 updated_at=now,
             )
@@ -2058,6 +2099,7 @@ class DocumentService:
             workflow_version="v1",
             workflow_provider=ai_provider_label,
             idempotency_key=f"ai:{run_key}",
+            max_attempts=self._settings.job_max_attempts,
             created_at=now,
             updated_at=now,
         )
@@ -2190,6 +2232,7 @@ class DocumentService:
                 .execution_options(populate_existing=True)
             )
         ).all()
+        attempts_by_job = await self._load_attempts_by_job_id([job.id for job in bundled_jobs])
         ai_job = next((job for job in bundled_jobs if job.job_type == "ai_generation"), None)
         reservation: CreditReservation | None = None
         if ai_job is not None:
@@ -2204,7 +2247,7 @@ class DocumentService:
         return ProcessDocumentResponse(
             document=_to_document_summary(document),
             source_bundle_id=source_bundle_id,
-            jobs=[_to_job_response(job) for job in bundled_jobs],
+            jobs=[_to_job_response(job, attempts_by_job.get(job.id, ())) for job in bundled_jobs],
             reservation_id=reservation.id if reservation else None,
             reserved_credits=reservation.amount if reservation else 0,
         )
@@ -2225,7 +2268,8 @@ class DocumentService:
             action="view",
             expected_workspace_id=job.workspace_id,
         )
-        return _to_job_response(job)
+        attempts_by_job = await self._load_attempts_by_job_id([job.id])
+        return _to_job_response(job, attempts_by_job.get(job.id, ()))
 
     async def generate_document(
         self,
@@ -2393,6 +2437,7 @@ class DocumentService:
                 else "python_local"
             ),
             idempotency_key=scoped_key or f"render:{job_id}",
+            max_attempts=self._settings.job_max_attempts,
             target_document_version_id=approved_version.id,
             target_template_version_id=template_version.id,
             expected_output_object_key=expected_key,
@@ -2503,10 +2548,11 @@ class DocumentService:
             document=document,
             current_version=current_version,
         )
+        attempts_by_job = await self._load_attempts_by_job_id([job.id])
         return GenerateDocumentResponse(
             document_id=document.id,
             document_status=cast(DocumentStatus, document.status),
-            job=_to_job_response(job),
+            job=_to_job_response(job, attempts_by_job.get(job.id, ())),
             latest_artifact=_to_artifact_response(eligible) if eligible else None,
         )
 

@@ -62,7 +62,7 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
     alembic_cfg.set_main_option("sqlalchemy.url", async_url)
 
     script_dir = ScriptDirectory.from_config(alembic_cfg)
-    assert script_dir.get_heads() == ["0007_m8_templates_and_artifacts"]
+    assert script_dir.get_heads() == ["0008_m9_jobs_reliability"]
 
     command.upgrade(alembic_cfg, "head")
 
@@ -99,7 +99,20 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
             "target_document_version_id",
             "target_template_version_id",
             "expected_output_object_key",
+            "max_attempts",
+            "next_retry_at",
+            "lease_expires_at",
+            "last_heartbeat_at",
         }.issubset(job_cols)
+        cb_cols = {col["name"] for col in inspector.get_columns("workflow_callback_events")}
+        assert {"outcome_id", "attempt_number"}.issubset(cb_cols)
+        job_indexes = {idx["name"] for idx in inspector.get_indexes("jobs")}
+        assert {"ix_jobs_status_next_retry", "ix_jobs_status_lease_expires"}.issubset(job_indexes)
+        cb_indexes = {idx["name"] for idx in inspector.get_indexes("workflow_callback_events")}
+        assert {
+            "ix_workflow_callback_events_job_outcome",
+            "uq_callback_events_processed_outcome",
+        }.issubset(cb_indexes)
     sync_engine.dispose()
 
     command.downgrade(alembic_cfg, "base")
@@ -150,7 +163,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
 
         command.upgrade(alembic_cfg, "head")
         assert asyncio.run(_fetch_alembic_versions(test_db_url)) == [
-            "0007_m8_templates_and_artifacts"
+            "0008_m9_jobs_reliability"
         ]
         pg_tables = asyncio.run(_fetch_pg_tables(test_db_url))
         assert {

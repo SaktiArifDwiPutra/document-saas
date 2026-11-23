@@ -38,6 +38,11 @@ _ALLOWLISTED_ROOT_ENV_KEYS: tuple[str, ...] = (
     "worker_job_timeout_seconds",
     "worker_outbound_timeout_seconds",
     "worker_replay_guard_max_entries",
+    "worker_heartbeat_path",
+    "worker_heartbeat_interval_seconds",
+    "worker_callback_max_attempts",
+    "worker_callback_retry_base_seconds",
+    "worker_shutdown_grace_seconds",
 )
 
 
@@ -108,6 +113,7 @@ class WorkerSettings(BaseSettings):
 
     backend_internal_base_url: str = "http://localhost:8000"
     worker_callback_path: str = "/api/v1/internal/workers/callback"
+    worker_heartbeat_path: str = "/api/v1/internal/jobs/{job_id}/heartbeat"
     internal_hmac_secret: str = "replace-with-local-dev-hmac-secret-minimum-32-chars"
     internal_hmac_timestamp_tolerance_seconds: int = Field(default=300, ge=30, le=300)
 
@@ -130,6 +136,10 @@ class WorkerSettings(BaseSettings):
     worker_job_timeout_seconds: float = Field(default=25.0, ge=0.1, le=120.0)
     worker_outbound_timeout_seconds: float = Field(default=10.0, ge=0.5, le=60.0)
     worker_replay_guard_max_entries: int = Field(default=10_000, ge=10, le=1_000_000)
+    worker_heartbeat_interval_seconds: float = Field(default=10.0, ge=0.05, le=120.0)
+    worker_callback_max_attempts: int = Field(default=3, ge=1, le=10)
+    worker_callback_retry_base_seconds: float = Field(default=0.25, ge=0.01, le=30.0)
+    worker_shutdown_grace_seconds: float = Field(default=5.0, ge=0.05, le=60.0)
 
     @model_validator(mode="before")
     @classmethod

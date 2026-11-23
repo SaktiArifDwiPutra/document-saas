@@ -71,6 +71,16 @@ export interface DocumentArtifactData {
   created_at: string;
 }
 
+export interface JobAttemptData {
+  attempt_number: number;
+  provider_execution_id: string | null;
+  status: "queued" | "running" | "completed" | "failed";
+  started_at: string;
+  completed_at: string | null;
+  error_code: string | null;
+  safe_metadata: Record<string, unknown>;
+}
+
 export interface JobData {
   id: string;
   workspace_id: string;
@@ -84,12 +94,17 @@ export interface JobData {
   workflow_version: string;
   workflow_provider: string;
   attempt_count: number;
+  max_attempts?: number;
+  next_retry_at?: string | null;
+  lease_expires_at?: string | null;
+  last_heartbeat_at?: string | null;
   started_at: string | null;
   completed_at: string | null;
   error_code: string | null;
   safe_error_message: string | null;
   created_at: string;
   updated_at: string;
+  attempts?: JobAttemptData[];
 }
 
 export interface DocumentSummaryData {

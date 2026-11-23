@@ -67,6 +67,7 @@ def _build_m6_app(
     worker_provider_mode: Literal["local", "http"] = "local",
     gemini_provider_mode: Literal["deterministic", "http"] = "deterministic",
     gemini_api_key: str | None = None,
+    job_max_attempts: int = 1,
 ) -> tuple[AsyncEngine, FastAPI, Settings, InMemoryObjectStorage]:
     db_file = tmp_path / db_name
     settings = Settings(
@@ -81,6 +82,7 @@ def _build_m6_app(
         worker_provider_mode=worker_provider_mode,
         gemini_provider_mode=gemini_provider_mode,
         gemini_api_key=gemini_api_key,
+        job_max_attempts=job_max_attempts,
         rate_limit_register_ip_max=100,
     )
     engine = create_engine(settings.database_url)

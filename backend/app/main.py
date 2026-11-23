@@ -1,18 +1,27 @@
 """FastAPI application factory."""
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.deps import get_object_storage
+from app.api.v1.deps import get_internal_replay_guard, get_object_storage
 from app.api.v1.router import api_v1_router
 from app.api.v1.storage import storage_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.db.session import create_engine, create_session_factory
+from app.orchestration.dispatcher import PostgresDurableJobDispatcher
 from app.services.builtin_templates import ensure_builtin_templates_seeded
+from app.services.gemini import (
+    DeterministicMeetingMinutesProvider,
+    HttpGeminiProvider,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -24,21 +33,97 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         get_object_storage(resolved_settings)
 
     @asynccontextmanager
-    async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if resolved_settings.object_storage_mode == "local":
             get_object_storage(resolved_settings)
-        if resolved_settings.environment == "local" and (
+
+        sweeper_engine = None
+        stop_event = asyncio.Event()
+        sweeper_task: asyncio.Task[None] | None = None
+        sweep_lock = asyncio.Lock()
+
+        needs_seed = resolved_settings.environment == "local" and (
             resolved_settings.object_storage_mode in ("local", "memory")
-        ):
-            engine = create_engine(resolved_settings.database_url)
-            try:
-                session_factory = create_session_factory(engine)
-                storage = get_object_storage(resolved_settings)
-                async with session_factory() as session:
-                    await ensure_builtin_templates_seeded(session=session, storage=storage)
-            finally:
-                await engine.dispose()
-        yield
+        )
+        needs_sweeper = bool(resolved_settings.job_sweeper_enabled)
+
+        session_factory = getattr(app.state, "sweeper_session_factory", None)
+        if (needs_seed or needs_sweeper) and session_factory is None:
+            sweeper_engine = create_engine(resolved_settings.database_url)
+            session_factory = create_session_factory(sweeper_engine)
+
+        if needs_seed and session_factory is not None:
+            seed_storage = getattr(app.state, "sweeper_storage", None) or get_object_storage(
+                resolved_settings
+            )
+            async with session_factory() as session:
+                await ensure_builtin_templates_seeded(session=session, storage=seed_storage)
+
+        if needs_sweeper and session_factory is not None:
+            async def _run_sweeper() -> None:
+                while not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(
+                            stop_event.wait(),
+                            timeout=resolved_settings.job_sweeper_interval_seconds,
+                        )
+                        return
+                    except TimeoutError:
+                        pass
+
+                    if stop_event.is_set():
+                        return
+
+                    async with sweep_lock:
+                        try:
+                            sweep_storage = getattr(
+                                app.state, "sweeper_storage", None
+                            ) or get_object_storage(resolved_settings)
+                            gemini = getattr(app.state, "gemini_provider", None)
+                            if gemini is None:
+                                gemini = (
+                                    HttpGeminiProvider(settings=resolved_settings)
+                                    if resolved_settings.gemini_provider_mode == "http"
+                                    else DeterministicMeetingMinutesProvider(
+                                        model_name=resolved_settings.gemini_model
+                                    )
+                                )
+                            dispatcher = PostgresDurableJobDispatcher(
+                                session_factory=session_factory,
+                                settings=resolved_settings,
+                                storage=sweep_storage,
+                                replay_guard=get_internal_replay_guard(resolved_settings),
+                                gemini_provider=gemini,
+                                loopback_client=None,
+                                worker_http_client=getattr(app.state, "worker_http_client", None),
+                                n8n_http_client=getattr(app.state, "n8n_http_client", None),
+                            )
+                            await dispatcher.reconcile_jobs(
+                                limit=resolved_settings.job_sweeper_batch_size
+                            )
+                            await dispatcher.dispatch_due_jobs(
+                                limit=resolved_settings.job_sweeper_batch_size
+                            )
+                            app.state.sweeper_ticks = (
+                                int(getattr(app.state, "sweeper_ticks", 0)) + 1
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Background job sweeper tick failed exc_type=%s",
+                                type(exc).__name__,
+                            )
+
+            sweeper_task = asyncio.create_task(_run_sweeper())
+
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if sweeper_task is not None:
+                with suppress(asyncio.CancelledError):
+                    await sweeper_task
+            if sweeper_engine is not None:
+                await sweeper_engine.dispose()
 
     application = FastAPI(
         title=resolved_settings.app_name,

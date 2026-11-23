@@ -12,12 +12,16 @@ from app.api.v1.deps import (
     get_internal_workflow_service,
     get_n8n_http_client,
     get_object_storage,
+    get_worker_http_client,
 )
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiResponse
 from app.models.auth import User
 from app.schemas.ai import (
     InternalCallbackAckResponse,
+    InternalJobDispatchResponse,
+    InternalJobHeartbeatResponse,
+    InternalJobReconcileResponse,
     SourceBundleResponse,
     UsageListResponse,
     UsageSummaryResponse,
@@ -114,6 +118,90 @@ async def receive_workflow_callback(
     """Receive signed AI completion or failure callbacks from n8n or Python fallback."""
     raw_body = await request.body()
     data = await internal_service.handle_workflow_callback(
+        raw_body=raw_body,
+        canonical_path=request.url.path,
+        timestamp_header=x_internal_timestamp,
+        event_id_header=x_internal_event_id,
+        signature_header=x_internal_signature,
+    )
+    return ApiResponse(data=data)
+
+
+@internal_router.post(
+    "/jobs/{job_id}/heartbeat",
+    response_model=ApiResponse[InternalJobHeartbeatResponse],
+)
+async def renew_internal_job_heartbeat(
+    job_id: UUID,
+    request: Request,
+    internal_service: Annotated[InternalWorkflowService, Depends(get_internal_workflow_service)],
+    x_internal_timestamp: Annotated[str | None, Header()] = None,
+    x_internal_event_id: Annotated[str | None, Header()] = None,
+    x_internal_signature: Annotated[str | None, Header()] = None,
+) -> ApiResponse[InternalJobHeartbeatResponse]:
+    """Extend lease expiration for a currently running job execution attempt."""
+    raw_body = await request.body()
+    data = await internal_service.renew_job_heartbeat(
+        job_id=job_id,
+        raw_body=raw_body,
+        canonical_path=request.url.path,
+        timestamp_header=x_internal_timestamp,
+        event_id_header=x_internal_event_id,
+        signature_header=x_internal_signature,
+    )
+    return ApiResponse(data=data)
+
+
+@internal_router.post(
+    "/jobs/dispatch",
+    response_model=ApiResponse[InternalJobDispatchResponse],
+)
+async def dispatch_internal_due_jobs(
+    request: Request,
+    internal_service: Annotated[InternalWorkflowService, Depends(get_internal_workflow_service)],
+    storage: Annotated[ObjectStorageService, Depends(get_object_storage)],
+    gemini_provider: Annotated[GeminiProvider, Depends(get_gemini_provider)],
+    worker_http_client: Annotated[httpx.AsyncClient | None, Depends(get_worker_http_client)],
+    n8n_http_client: Annotated[httpx.AsyncClient | None, Depends(get_n8n_http_client)],
+    x_internal_timestamp: Annotated[str | None, Header()] = None,
+    x_internal_event_id: Annotated[str | None, Header()] = None,
+    x_internal_signature: Annotated[str | None, Header()] = None,
+) -> ApiResponse[InternalJobDispatchResponse]:
+    """Claim and dispatch due queued jobs (invoked by external cron/scheduler)."""
+    raw_body = await request.body()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=request.app),
+        base_url="http://internal-backend",
+    ) as loopback_client:
+        data = await internal_service.handle_internal_dispatch_request(
+            raw_body=raw_body,
+            canonical_path=request.url.path,
+            timestamp_header=x_internal_timestamp,
+            event_id_header=x_internal_event_id,
+            signature_header=x_internal_signature,
+            storage=storage,
+            gemini_provider=gemini_provider,
+            loopback_client=loopback_client,
+            worker_http_client=worker_http_client,
+            n8n_http_client=n8n_http_client,
+        )
+    return ApiResponse(data=data)
+
+
+@internal_router.post(
+    "/jobs/reconcile",
+    response_model=ApiResponse[InternalJobReconcileResponse],
+)
+async def reconcile_internal_jobs(
+    request: Request,
+    internal_service: Annotated[InternalWorkflowService, Depends(get_internal_workflow_service)],
+    x_internal_timestamp: Annotated[str | None, Header()] = None,
+    x_internal_event_id: Annotated[str | None, Header()] = None,
+    x_internal_signature: Annotated[str | None, Header()] = None,
+) -> ApiResponse[InternalJobReconcileResponse]:
+    """Sweep expired running job leases and stale credit reservations cleanly."""
+    raw_body = await request.body()
+    data = await internal_service.handle_internal_reconcile_request(
         raw_body=raw_body,
         canonical_path=request.url.path,
         timestamp_header=x_internal_timestamp,

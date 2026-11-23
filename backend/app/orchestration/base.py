@@ -19,6 +19,8 @@ class WorkflowDispatchRequest(BaseModel):
 
     job_id: UUID
     idempotency_key: str
+    attempt_number: int = 1
+    external_execution_id: str | None = None
     workflow_key: str
     workflow_version: str
     document_type: str

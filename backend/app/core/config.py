@@ -102,7 +102,7 @@ class Settings(BaseSettings):
     object_storage_bucket: str = "document-saas-private"
     download_url_ttl_seconds: int = Field(default=300, ge=30, le=900)
 
-    # M6 AI document engine & internal workflow orchestration settings.
+    # M6/M8 AI document engine & internal workflow orchestration settings.
     source_bundle_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     max_callback_payload_bytes: int = Field(default=512 * 1024, ge=4096, le=5 * 1024 * 1024)
     workflow_orchestrator_provider: Literal["none", "python", "n8n"] = "none"
@@ -115,6 +115,17 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
     gemini_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+
+    # M9 durable background jobs, retries, leases, and in-process sweeper settings.
+    job_max_attempts: int = Field(default=3, ge=1, le=10)
+    job_retry_base_delay_seconds: int = Field(default=5, ge=1, le=300)
+    job_retry_max_delay_seconds: int = Field(default=60, ge=1, le=3600)
+    job_lease_ttl_seconds: int = Field(default=120, ge=1, le=3600)
+    job_heartbeat_extend_seconds: int = Field(default=60, ge=1, le=1800)
+    job_sweeper_enabled: bool | None = None
+    job_sweeper_interval_seconds: float = Field(default=15.0, ge=0.05, le=300.0)
+    job_sweeper_batch_size: int = Field(default=20, ge=1, le=100)
+    job_credit_reservation_extension_seconds: int = Field(default=300, ge=10, le=7200)
 
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
@@ -196,8 +207,17 @@ class Settings(BaseSettings):
                 raise ValueError("SQLite is not permitted in staging/production")
             if any("*" in origin for origin in self.cors_origins):
                 raise ValueError("Wildcard CORS origins are not permitted in staging/production")
-        elif self.object_storage_mode is None:
-            self.object_storage_mode = "local"
+            if self.job_sweeper_enabled is True:
+                raise ValueError(
+                    "job_sweeper_enabled is not permitted in staging/production; "
+                    "use external scheduler endpoints"
+                )
+            self.job_sweeper_enabled = False
+        else:
+            if self.object_storage_mode is None:
+                self.object_storage_mode = "local"
+            if self.job_sweeper_enabled is None:
+                self.job_sweeper_enabled = self.environment == "local"
         return self
 
     def get_storage_endpoint_base_url(self) -> str:

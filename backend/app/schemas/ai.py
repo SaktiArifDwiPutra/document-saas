@@ -19,6 +19,8 @@ WorkflowFailureCode = Literal[
     "OUTPUT_SCHEMA_INVALID",
     "CALLBACK_DELIVERY_FAILED",
     "WORKFLOW_CONFIGURATION_ERROR",
+    "JOB_LEASE_EXPIRED",
+    "TRANSIENT_INFRA_ERROR",
 ]
 
 
@@ -162,6 +164,8 @@ class WorkflowCallbackRequest(BaseModel):
     workflow_version: str = Field(min_length=1, max_length=32)
     document_type: str = Field(min_length=1, max_length=64)
     event_type: Literal["completed", "failed"]
+    outcome_id: str | None = Field(default=None, min_length=1, max_length=128)
+    attempt_number: int | None = Field(default=None, ge=1, le=100)
     external_execution_id: str | None = Field(default=None, max_length=128)
     result: MeetingMinutesDraftContent | None = None
     error_code: WorkflowFailureCode | None = None
@@ -196,6 +200,8 @@ class WorkerCallbackRequest(BaseModel):
     job_id: UUID
     job_type: Literal["normalize", "docx_render"]
     event_type: Literal["completed", "failed"]
+    outcome_id: str | None = Field(default=None, min_length=1, max_length=128)
+    attempt_number: int | None = Field(default=None, ge=1, le=100)
     external_execution_id: str | None = Field(default=None, max_length=128)
     normalized_sources: list[NormalizedSourceItem] = Field(default_factory=list, max_length=10)
     output_object_key: str | None = Field(default=None, max_length=512)
@@ -207,10 +213,64 @@ class InternalCallbackAckResponse(BaseModel):
     """Acknowledgment returned by internal workflow and worker callback endpoints."""
 
     event_id: str
+    outcome_id: str | None = None
     job_id: UUID
     job_status: JobStatus
     document_status: DocumentStatus
     result_status: Literal["processed", "ignored_duplicate"]
+
+
+class InternalJobHeartbeatRequest(BaseModel):
+    """Signed internal request renewing a running job attempt lease."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_number: int = Field(ge=1, le=100)
+    external_execution_id: str = Field(min_length=1, max_length=128)
+    extend_seconds: int | None = Field(default=None, ge=1, le=3600)
+
+
+class InternalJobHeartbeatResponse(BaseModel):
+    """Heartbeat acknowledgment with the updated lease expiration timestamp."""
+
+    job_id: UUID
+    attempt_number: int
+    external_execution_id: str
+    lease_expires_at: datetime
+    last_heartbeat_at: datetime
+
+
+class InternalJobDispatchRequest(BaseModel):
+    """Signed request asking the dispatcher to claim and launch queued due jobs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class InternalJobDispatchResponse(BaseModel):
+    """Result returned after dispatching due queued jobs."""
+
+    claimed_count: int
+    dispatched_job_ids: list[UUID]
+
+
+class InternalJobReconcileRequest(BaseModel):
+    """Signed request asking the reconciler to sweep expired leases and stale credits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+class InternalJobReconcileResponse(BaseModel):
+    """Summary of expired job leases and stale reservations reconciled."""
+
+    expired_leases_checked: int
+    requeued_jobs: int
+    failed_jobs: int
+    released_reservations: int
+    cancelled_paired_jobs: int
 
 
 class UsageEventResponse(BaseModel):

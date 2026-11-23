@@ -1,12 +1,15 @@
 """Python fallback orchestrator adapter executing grounded AI workflows via internal API."""
 
+import asyncio
 import time
-from uuid import uuid4
+from typing import Protocol
+from uuid import UUID, uuid4
 
 import httpx
 
 from app.core.config import Settings
 from app.core.internal_auth import compute_internal_hmac
+from app.core.job_errors import build_deterministic_outcome_id
 from app.orchestration.base import (
     OrchestratorHealth,
     WorkflowDispatchRequest,
@@ -21,6 +24,28 @@ from app.services.gemini import GeminiProvider, GeminiProviderError
 _SUPPORTED_WORKFLOW_KEYS = frozenset({"document_generation_v1", "meeting_minutes_v1"})
 
 
+class DirectWorkflowBridge(Protocol):
+    """In-process bridge avoiding loopback ASGITransport when invoked from background sweepers."""
+
+    async def fetch_source_bundle(
+        self,
+        *,
+        source_bundle_id: UUID,
+        job_id: UUID,
+    ) -> SourceBundleResponse:
+        """Load validated source bundle for an active job directly from persistence."""
+        ...
+
+    async def deliver_workflow_callback(
+        self,
+        *,
+        payload: WorkflowCallbackRequest,
+        request_nonce: str,
+    ) -> None:
+        """Submit workflow callback directly through transactional backend domain logic."""
+        ...
+
+
 class PythonWorkflowAdapter:
     """In-Python WorkflowOrchestrator adapter matching n8n's signed API contract."""
 
@@ -29,11 +54,13 @@ class PythonWorkflowAdapter:
         *,
         settings: Settings,
         gemini_provider: GeminiProvider,
-        http_client: httpx.AsyncClient,
+        http_client: httpx.AsyncClient | None = None,
+        direct_bridge: DirectWorkflowBridge | None = None,
     ) -> None:
         self._settings = settings
         self._gemini = gemini_provider
         self._client = http_client
+        self._direct_bridge = direct_bridge
 
     def _signed_headers(
         self,
@@ -70,31 +97,76 @@ class PythonWorkflowAdapter:
         callback_endpoint: str,
         payload: WorkflowCallbackRequest,
     ) -> None:
+        if self._direct_bridge is not None and self._client is None:
+            await self._direct_bridge.deliver_workflow_callback(
+                payload=payload,
+                request_nonce=f"pywf-{uuid4()}",
+            )
+            return
+
+        if self._client is None:
+            raise RuntimeError("PythonWorkflowAdapter requires http_client or direct_bridge.")
+
         raw_body = payload.model_dump_json().encode("utf-8")
-        event_id = f"pywf-{uuid4()}"
-        headers = self._signed_headers(
-            method="POST",
-            canonical_path=callback_endpoint,
-            raw_body=raw_body,
-            event_id=event_id,
-        )
-        res = await self._client.post(callback_endpoint, content=raw_body, headers=headers)
-        res.raise_for_status()
+        max_attempts = 3
+        for attempt_idx in range(1, max_attempts + 1):
+            event_id = f"pywf-{uuid4()}"
+            headers = self._signed_headers(
+                method="POST",
+                canonical_path=callback_endpoint,
+                raw_body=raw_body,
+                event_id=event_id,
+            )
+            try:
+                res = await self._client.post(callback_endpoint, content=raw_body, headers=headers)
+            except httpx.HTTPError:
+                if attempt_idx >= max_attempts:
+                    raise
+                await asyncio.sleep(0.05 * (2 ** (attempt_idx - 1)))
+                continue
+
+            if res.status_code < 400:
+                return
+            if 400 <= res.status_code < 500 and res.status_code != 429:
+                res.raise_for_status()
+            if attempt_idx >= max_attempts:
+                res.raise_for_status()
+            await asyncio.sleep(0.05 * (2 ** (attempt_idx - 1)))
 
     async def dispatch(self, job_payload: WorkflowDispatchRequest) -> WorkflowDispatchResult:
         """Fetch signed source bundle, call GeminiProvider, and submit signed callback."""
-        exec_id = f"pyexec-{uuid4()}"
-        if (
-            job_payload.workflow_key not in _SUPPORTED_WORKFLOW_KEYS
-            or job_payload.document_type != "meeting_minutes"
-        ):
-            failure = WorkflowCallbackRequest(
+        exec_id = job_payload.external_execution_id or f"pyexec-{uuid4()}"
+        attempt_num = job_payload.attempt_number
+
+        def _make_failure(
+            *,
+            error_code: str,
+            safe_error_message: str,
+        ) -> WorkflowCallbackRequest:
+            return WorkflowCallbackRequest(
                 job_id=job_payload.job_id,
                 workflow_key=job_payload.workflow_key,
                 workflow_version=job_payload.workflow_version,
                 document_type=job_payload.document_type,
                 event_type="failed",
+                outcome_id=build_deterministic_outcome_id(
+                    source_service="workflow",
+                    job_id=job_payload.job_id,
+                    attempt_number=attempt_num,
+                    external_execution_id=exec_id,
+                    event_type="failed",
+                ),
+                attempt_number=attempt_num,
                 external_execution_id=exec_id,
+                error_code=error_code,  # type: ignore[arg-type]
+                safe_error_message=safe_error_message,
+            )
+
+        if (
+            job_payload.workflow_key not in _SUPPORTED_WORKFLOW_KEYS
+            or job_payload.document_type != "meeting_minutes"
+        ):
+            failure = _make_failure(
                 error_code="UNSUPPORTED_DOCUMENT_TYPE",
                 safe_error_message="Jenis dokumen atau workflow belum didukung.",
             )
@@ -109,23 +181,32 @@ class PythonWorkflowAdapter:
                 message="Unsupported workflow reported via signed failure callback.",
             )
 
-        retrieval_path = job_payload.input_reference.retrieval_endpoint
-        get_headers = self._signed_headers(
-            method="GET",
-            canonical_path=retrieval_path,
-            raw_body=b"",
-            event_id=f"pybundle-{uuid4()}",
-            job_id=str(job_payload.job_id),
-        )
-        bundle_res = await self._client.get(retrieval_path, headers=get_headers)
-        if bundle_res.status_code >= 400:
-            failure = WorkflowCallbackRequest(
-                job_id=job_payload.job_id,
-                workflow_key=job_payload.workflow_key,
-                workflow_version=job_payload.workflow_version,
-                document_type=job_payload.document_type,
-                event_type="failed",
-                external_execution_id=exec_id,
+        bundle: SourceBundleResponse | None = None
+        if self._direct_bridge is not None and self._client is None:
+            try:
+                bundle = await self._direct_bridge.fetch_source_bundle(
+                    source_bundle_id=job_payload.input_reference.source_bundle_id,
+                    job_id=job_payload.job_id,
+                )
+            except Exception:
+                bundle = None
+        else:
+            if self._client is None:
+                raise RuntimeError("PythonWorkflowAdapter requires http_client or direct_bridge.")
+            retrieval_path = job_payload.input_reference.retrieval_endpoint
+            get_headers = self._signed_headers(
+                method="GET",
+                canonical_path=retrieval_path,
+                raw_body=b"",
+                event_id=f"pybundle-{uuid4()}",
+                job_id=str(job_payload.job_id),
+            )
+            bundle_res = await self._client.get(retrieval_path, headers=get_headers)
+            if bundle_res.status_code < 400:
+                bundle = SourceBundleResponse.model_validate(bundle_res.json()["data"])
+
+        if bundle is None:
+            failure = _make_failure(
                 error_code="INVALID_INPUT",
                 safe_error_message="Bundel sumber dokumen tidak siap atau tidak valid.",
             )
@@ -140,7 +221,6 @@ class PythonWorkflowAdapter:
                 message="Source bundle retrieval failure reported via signed callback.",
             )
 
-        bundle = SourceBundleResponse.model_validate(bundle_res.json()["data"])
         try:
             ai_output = await self._gemini.generate_meeting_minutes(bundle)
             callback_payload = WorkflowCallbackRequest(
@@ -149,18 +229,20 @@ class PythonWorkflowAdapter:
                 workflow_version=job_payload.workflow_version,
                 document_type=job_payload.document_type,
                 event_type="completed",
+                outcome_id=build_deterministic_outcome_id(
+                    source_service="workflow",
+                    job_id=job_payload.job_id,
+                    attempt_number=attempt_num,
+                    external_execution_id=exec_id,
+                    event_type="completed",
+                ),
+                attempt_number=attempt_num,
                 external_execution_id=exec_id,
                 result=ai_output.draft,
                 provider_metadata=ai_output.usage,
             )
         except GeminiProviderError as exc:
-            callback_payload = WorkflowCallbackRequest(
-                job_id=job_payload.job_id,
-                workflow_key=job_payload.workflow_key,
-                workflow_version=job_payload.workflow_version,
-                document_type=job_payload.document_type,
-                event_type="failed",
-                external_execution_id=exec_id,
+            callback_payload = _make_failure(
                 error_code=exc.code,
                 safe_error_message=exc.safe_message,
             )
