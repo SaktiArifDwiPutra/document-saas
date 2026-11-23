@@ -58,6 +58,19 @@ export interface DocumentSourceData {
   created_at: string;
 }
 
+export interface DocumentArtifactData {
+  id: string;
+  document_id: string;
+  document_version_id: string;
+  template_version_id: string;
+  job_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content_hash: string;
+  created_at: string;
+}
+
 export interface JobData {
   id: string;
   workspace_id: string;
@@ -65,6 +78,8 @@ export interface JobData {
   job_type: JobType;
   status: JobStatus;
   source_bundle_id: string | null;
+  target_document_version_id?: string | null;
+  target_template_version_id?: string | null;
   workflow_key: string;
   workflow_version: string;
   workflow_provider: string;
@@ -96,6 +111,21 @@ export interface DocumentDetailData extends DocumentSummaryData {
   sources_count: number;
   jobs: JobData[];
   review_readiness?: DocumentReviewReadiness | null;
+  latest_artifact?: DocumentArtifactData | null;
+}
+
+export interface GenerateDocumentData {
+  document_id: string;
+  document_status: DocumentStatus;
+  job: JobData;
+  latest_artifact: DocumentArtifactData | null;
+}
+
+export interface DownloadDocumentData {
+  document_id: string;
+  artifact: DocumentArtifactData;
+  download_url: string;
+  expires_at: string;
 }
 
 export interface DocumentListData {
@@ -118,7 +148,7 @@ export interface DocumentSourceListData {
 export interface UploadIntentData {
   object_key: string;
   upload_url: string;
-  method: string;
+  method: "PUT";
   required_headers: Record<string, string>;
   expires_at: string;
   max_file_size_bytes: number;
@@ -825,5 +855,42 @@ export async function getWorkspaceUsageSummary(
     },
   );
   return parseApiResponse<UsageSummaryData>(res);
+}
+
+export async function generateDocument(
+  accessToken: string,
+  documentId: string,
+  idempotencyKey?: string,
+): Promise<GenerateDocumentData> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+  };
+  if (idempotencyKey && idempotencyKey.trim()) {
+    headers["Idempotency-Key"] = idempotencyKey.trim();
+  }
+  const res = await fetch(
+    `${getApiBaseUrl()}/documents/${encodeURIComponent(documentId)}/generate`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ idempotency_key: idempotencyKey ?? null }),
+    },
+  );
+  return parseApiResponse<GenerateDocumentData>(res);
+}
+
+export async function getDocumentDownloadUrl(
+  accessToken: string,
+  documentId: string,
+): Promise<DownloadDocumentData> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/documents/${encodeURIComponent(documentId)}/download`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  );
+  return parseApiResponse<DownloadDocumentData>(res);
 }
 

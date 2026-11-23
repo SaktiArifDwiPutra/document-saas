@@ -28,6 +28,7 @@ def test_settings(tmp_path: Path) -> Settings:
         internal_hmac_timestamp_tolerance_seconds=300,
         beta_complimentary_credits=None,
         cookie_secure=False,
+        object_storage_mode="memory",
         cors_origins=["http://localhost:3000"],
     )
 

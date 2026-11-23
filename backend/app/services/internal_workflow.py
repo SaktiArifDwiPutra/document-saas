@@ -11,6 +11,7 @@ from typing import Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
 import httpx
+from docx_engine import DocxTemplateError, render_meeting_minutes_docx
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.file_validation import validate_uploaded_content
+from app.core.file_validation import normalize_content_type, validate_uploaded_content
 from app.core.internal_auth import (
     InMemoryReplayGuard,
     InternalAuthError,
@@ -31,13 +32,16 @@ from app.models.auth import User
 from app.models.credit import CreditReservation
 from app.models.document import (
     Document,
+    DocumentArtifact,
     DocumentSource,
     DocumentVersion,
     Job,
     JobAttempt,
+    TemplateVersion,
     UsageEvent,
     WorkflowCallbackEvent,
 )
+from app.models.workspace import Workspace
 from app.orchestration.base import (
     WorkflowDispatchRequest,
     WorkflowInputReference,
@@ -59,10 +63,16 @@ from app.schemas.ai import (
     WorkflowCallbackRequest,
 )
 from app.schemas.document import DocumentStatus, DocumentType, JobStatus, SourceType
+from app.services.builtin_templates import (
+    BUILTIN_NOTULEN_VERSION_ID,
+    DOCX_CONTENT_TYPE,
+    build_artifact_filename,
+    ensure_builtin_template_storage,
+)
 from app.services.credit import CreditService
 from app.services.document import ACTIVE_JOB_STATUSES
 from app.services.gemini import GeminiProvider
-from app.services.storage import ObjectStorageService
+from app.services.storage import ObjectStorageService, build_signed_ranged_upload_url
 from app.services.workspace_access import (
     record_workspace_audit,
     require_active_workspace_membership,
@@ -492,6 +502,13 @@ class InternalWorkflowService:
         )
         return int(max_num or 0) + 1
 
+    async def is_normalize_job(self, *, job_id: UUID) -> bool:
+        """Return True iff the given job_id is an M6 normalize job."""
+        job_type = await self._session.scalar(
+            select(Job.job_type).where(Job.id == job_id).execution_options(populate_existing=True)
+        )
+        return job_type == "normalize"
+
     async def handle_worker_callback(
         self,
         *,
@@ -500,8 +517,16 @@ class InternalWorkflowService:
         timestamp_header: str | None,
         event_id_header: str | None,
         signature_header: str | None,
+        storage: ObjectStorageService | None = None,
     ) -> InternalCallbackAckResponse:
         """Process signed Python Worker normalize or docx_render callbacks atomically."""
+        if len(raw_body) > self._settings.max_callback_payload_bytes:
+            raise AppError(
+                code="CALLBACK_INVALID",
+                message="Ukuran payload callback melebihi batas aman.",
+                status_code=413,
+            )
+
         _, event_id = self._verify_signed_headers(
             method="POST",
             canonical_path=canonical_path,
@@ -531,6 +556,44 @@ class InternalWorkflowService:
                 status_code=409,
             )
 
+        pre_job_meta = (
+            await self._session.execute(
+                select(Job.document_id, Job.target_document_version_id).where(
+                    Job.id == payload.job_id
+                )
+            )
+        ).first()
+        if pre_job_meta is None:
+            raise AppError(code="NOT_FOUND", message="Job worker tidak ditemukan.", status_code=404)
+        pre_doc_id, pre_target_version_id = pre_job_meta
+
+        # Canonical lock #1: Document
+        document = await self._session.scalar(
+            select(Document)
+            .where(Document.id == pre_doc_id, Document.deleted_at.is_(None))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if document is None:
+            raise AppError(code="NOT_FOUND", message="Dokumen tidak ditemukan.", status_code=404)
+
+        # Canonical lock #2: DocumentVersion (when present)
+        target_version_lookup_id = (
+            pre_target_version_id or document.approved_version_id or document.current_version_id
+        )
+        locked_version: DocumentVersion | None = None
+        if target_version_lookup_id is not None:
+            locked_version = await self._session.scalar(
+                select(DocumentVersion)
+                .where(
+                    DocumentVersion.id == target_version_lookup_id,
+                    DocumentVersion.document_id == document.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+        # Canonical lock #3: Job
         job = await self._session.scalar(
             select(Job)
             .where(Job.id == payload.job_id)
@@ -546,17 +609,20 @@ class InternalWorkflowService:
                 status_code=409,
             )
 
-        document = await self._session.scalar(
-            select(Document)
-            .where(Document.id == job.document_id, Document.deleted_at.is_(None))
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if document is None:
-            raise AppError(code="NOT_FOUND", message="Dokumen tidak ditemukan.", status_code=404)
-
         now = datetime.now(UTC)
         if job.status in ("completed", "failed", "cancelled"):
+            if job.job_type == "docx_render" and (
+                document.approved_version_id != job.target_document_version_id
+                or document.selected_template_version_id != job.target_template_version_id
+            ):
+                raise AppError(
+                    code="INVALID_JOB_STATE",
+                    message=(
+                        "Callback render DOCX tidak lagi cocok dengan versi atau templat "
+                        "dokumen saat ini."
+                    ),
+                    status_code=409,
+                )
             if job.status == payload.event_type:
                 dup_evt = WorkflowCallbackEvent(
                     job_id=job.id,
@@ -592,20 +658,233 @@ class InternalWorkflowService:
                 status_code=409,
             )
 
-        doc_sources = (
-            await self._session.scalars(
-                select(DocumentSource).where(
-                    DocumentSource.workspace_id == job.workspace_id,
-                    DocumentSource.document_id == document.id,
-                    DocumentSource.validation_status == "valid",
+        attempt_num = await self._next_attempt_number(job.id)
+        if job.job_type == "docx_render":
+            if (
+                job.target_document_version_id is None
+                or job.target_template_version_id is None
+                or job.expected_output_object_key is None
+                or document.status != "rendering"
+                or document.approved_version_id is None
+                or document.current_version_id is None
+                or document.approved_version_id != document.current_version_id
+                or document.approved_version_id != job.target_document_version_id
+                or locked_version is None
+                or locked_version.id != job.target_document_version_id
+                or locked_version.approval_status != "approved"
+                or document.selected_template_version_id != job.target_template_version_id
+            ):
+                raise AppError(
+                    code="INVALID_JOB_STATE",
+                    message=(
+                        "Callback render DOCX ditolak karena versi disetujui, status dokumen, "
+                        "atau templat terpilih telah berubah."
+                    ),
+                    status_code=409,
+                )
+
+            if payload.event_type == "completed":
+                if storage is None:
+                    raise AppError(
+                        code="INTERNAL_ERROR",
+                        message="Adapter penyimpanan tidak tersedia untuk verifikasi artefak.",
+                        status_code=500,
+                    )
+                if (
+                    not payload.output_object_key
+                    or payload.output_object_key != job.expected_output_object_key
+                ):
+                    raise AppError(
+                        code="CALLBACK_INVALID",
+                        message="output_object_key pada callback render tidak cocok dengan job.",
+                        status_code=422,
+                    )
+                storage.verify_artifact_key(
+                    object_key=job.expected_output_object_key,
+                    workspace_id=job.workspace_id,
+                    document_id=document.id,
+                    job_id=job.id,
+                )
+                stored_artifact = storage.get_object(object_key=job.expected_output_object_key)
+                if (
+                    stored_artifact is None
+                    or len(stored_artifact.content) == 0
+                    or not stored_artifact.content.startswith(b"PK\x03\x04")
+                    or normalize_content_type(stored_artifact.content_type) != DOCX_CONTENT_TYPE
+                ):
+                    raise AppError(
+                        code="CALLBACK_INVALID",
+                        message=(
+                            "Berkas artefak DOCX tidak ditemukan atau tidak valid di penyimpanan."
+                        ),
+                        status_code=422,
+                    )
+
+                sha256_hash = hashlib.sha256(stored_artifact.content).hexdigest()
+                size_bytes = len(stored_artifact.content)
+                artifact_filename = build_artifact_filename(
+                    document.title,
+                    locked_version.version_number,
+                )
+                artifact = DocumentArtifact(
+                    workspace_id=document.workspace_id,
+                    document_id=document.id,
+                    document_version_id=locked_version.id,
+                    template_version_id=job.target_template_version_id,
+                    job_id=job.id,
+                    storage_object_key=job.expected_output_object_key,
+                    filename=artifact_filename,
+                    content_type=DOCX_CONTENT_TYPE,
+                    content_hash=sha256_hash,
+                    size_bytes=size_bytes,
+                    created_by_user_id=(
+                        locked_version.approved_by_user_id or document.created_by_user_id
+                    ),
+                    created_at=now,
+                )
+                self._session.add(artifact)
+                await self._session.flush()
+
+                document.status = "completed"
+                document.updated_at = now
+                job.status = "completed"
+                job.started_at = job.started_at or now
+                job.completed_at = now
+                job.attempt_count += 1
+                job.external_execution_id = (
+                    payload.external_execution_id or job.external_execution_id
+                )
+
+                self._session.add(
+                    JobAttempt(
+                        job_id=job.id,
+                        attempt_number=attempt_num,
+                        provider_execution_id=payload.external_execution_id,
+                        status="completed",
+                        started_at=now,
+                        completed_at=now,
+                        safe_metadata={"job_type": "docx_render", "size_bytes": size_bytes},
+                    )
+                )
+                self._session.add(
+                    WorkflowCallbackEvent(
+                        job_id=job.id,
+                        event_id=event_id,
+                        source_service="worker",
+                        event_type="completed",
+                        received_at=now,
+                        signature_valid=True,
+                        payload_hash=payload_hash,
+                        processed_at=now,
+                        result_status="processed",
+                    )
+                )
+                record_workspace_audit(
+                    self._session,
+                    workspace_id=document.workspace_id,
+                    actor_user_id=None,
+                    action="documents.rendered",
+                    resource_type="document_artifact",
+                    resource_id=str(artifact.id),
+                    metadata={
+                        "document_id": str(document.id),
+                        "document_version_id": str(locked_version.id),
+                        "template_version_id": str(job.target_template_version_id),
+                        "size_bytes": size_bytes,
+                    },
+                )
+                try:
+                    await self._session.commit()
+                except IntegrityError as exc:
+                    await self._session.rollback()
+                    raise AppError(
+                        code="CALLBACK_INVALID",
+                        message="Replay event_id atau duplikasi artefak render ditolak.",
+                        status_code=409,
+                    ) from exc
+                return InternalCallbackAckResponse(
+                    event_id=event_id,
+                    job_id=job.id,
+                    job_status="completed",
+                    document_status="completed",
+                    result_status="processed",
+                )
+
+            job.status = "failed"
+            job.started_at = job.started_at or now
+            job.completed_at = now
+            job.attempt_count += 1
+            job.external_execution_id = payload.external_execution_id or job.external_execution_id
+            job.error_code = payload.error_code or "RENDER_FAILED"
+            job.safe_error_message = (
+                payload.safe_error_message or "Rendering DOCX gagal dijalankan oleh worker."
+            )
+            document.status = "failed"
+            document.updated_at = now
+
+            self._session.add(
+                JobAttempt(
+                    job_id=job.id,
+                    attempt_number=attempt_num,
+                    provider_execution_id=payload.external_execution_id,
+                    status="failed",
+                    started_at=now,
+                    completed_at=now,
+                    error_code=job.error_code,
+                    safe_metadata={"job_type": "docx_render"},
                 )
             )
-        ).all()
-        sources_by_id = {src.id: src for src in doc_sources}
+            self._session.add(
+                WorkflowCallbackEvent(
+                    job_id=job.id,
+                    event_id=event_id,
+                    source_service="worker",
+                    event_type="failed",
+                    received_at=now,
+                    signature_valid=True,
+                    payload_hash=payload_hash,
+                    processed_at=now,
+                    result_status="processed",
+                )
+            )
+            record_workspace_audit(
+                self._session,
+                workspace_id=document.workspace_id,
+                actor_user_id=None,
+                action="documents.render_failed",
+                resource_type="document",
+                resource_id=str(document.id),
+                metadata={"job_id": str(job.id), "error_code": job.error_code},
+            )
+            try:
+                await self._session.commit()
+            except IntegrityError as exc:
+                await self._session.rollback()
+                raise AppError(
+                    code="CALLBACK_INVALID",
+                    message="Replay event_id callback worker ditolak.",
+                    status_code=409,
+                ) from exc
+            return InternalCallbackAckResponse(
+                event_id=event_id,
+                job_id=job.id,
+                job_status="failed",
+                document_status="failed",
+                result_status="processed",
+            )
 
-        attempt_num = await self._next_attempt_number(job.id)
         if payload.event_type == "completed":
             if job.job_type == "normalize":
+                doc_sources = (
+                    await self._session.scalars(
+                        select(DocumentSource).where(
+                            DocumentSource.workspace_id == job.workspace_id,
+                            DocumentSource.document_id == document.id,
+                            DocumentSource.validation_status == "valid",
+                        )
+                    )
+                ).all()
+                sources_by_id = {src.id: src for src in doc_sources}
                 for item in payload.normalized_sources:
                     target_src = sources_by_id.get(item.source_id)
                     if target_src is None:
@@ -1696,3 +1975,318 @@ class InternalWorkflowService:
         if doc_status is None:
             return data
         return data.model_copy(update={"document_status": cast(DocumentStatus, doc_status)})
+
+    async def _fail_running_render_job(
+        self,
+        *,
+        job_id: UUID,
+        error_code: str,
+        safe_message: str,
+    ) -> None:
+        """Fail an active docx_render job while preserving approved_version_id (zero credits)."""
+        pre_meta = (
+            await self._session.execute(
+                select(Job.document_id, Job.target_document_version_id).where(Job.id == job_id)
+            )
+        ).first()
+        if pre_meta is None:
+            return
+        doc_id, target_ver_id = pre_meta
+
+        # Canonical lock #1: Document
+        document = await self._session.scalar(
+            select(Document)
+            .where(Document.id == doc_id, Document.deleted_at.is_(None))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if document is not None and target_ver_id is not None:
+            # Canonical lock #2: DocumentVersion
+            await self._session.scalar(
+                select(DocumentVersion)
+                .where(
+                    DocumentVersion.id == target_ver_id,
+                    DocumentVersion.document_id == document.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        # Canonical lock #3: Job
+        job = await self._session.scalar(
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if job is None or job.job_type != "docx_render" or job.status not in ACTIVE_JOB_STATUSES:
+            await self._session.commit()
+            return
+
+        now = datetime.now(UTC)
+        attempt_num = await self._next_attempt_number(job.id)
+        job.status = "failed"
+        job.started_at = job.started_at or now
+        job.completed_at = now
+        job.attempt_count += 1
+        job.error_code = error_code[:64]
+        job.safe_error_message = safe_message[:255]
+        if document is not None and document.status == "rendering":
+            document.status = "failed"
+            document.updated_at = now
+
+        self._session.add(
+            JobAttempt(
+                job_id=job.id,
+                attempt_number=attempt_num,
+                provider_execution_id=job.external_execution_id,
+                status="failed",
+                started_at=now,
+                completed_at=now,
+                error_code=job.error_code,
+                safe_metadata={"job_type": "docx_render", "stage": "dispatch"},
+            )
+        )
+        await self._session.commit()
+        self._session.expunge_all()
+
+    async def dispatch_docx_render_job(
+        self,
+        *,
+        job_id: UUID,
+        loopback_client: httpx.AsyncClient,
+        storage: ObjectStorageService,
+        worker_http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Transition a queued docx_render job to running and execute Worker or local fallback."""
+        pre_meta = (
+            await self._session.execute(
+                select(Job.document_id, Job.target_document_version_id).where(Job.id == job_id)
+            )
+        ).first()
+        if pre_meta is None:
+            return
+        doc_id, pre_ver_id = pre_meta
+
+        # Canonical lock #1: Document
+        document = await self._session.scalar(
+            select(Document)
+            .where(Document.id == doc_id, Document.deleted_at.is_(None))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if document is None or document.status != "rendering":
+            await self._session.commit()
+            return
+
+        # Canonical lock #2: DocumentVersion
+        target_ver: DocumentVersion | None = None
+        lookup_ver_id = pre_ver_id or document.approved_version_id
+        if lookup_ver_id is not None:
+            target_ver = await self._session.scalar(
+                select(DocumentVersion)
+                .where(
+                    DocumentVersion.id == lookup_ver_id,
+                    DocumentVersion.document_id == document.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+        # Canonical lock #3: Job
+        render_job = await self._session.scalar(
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            render_job is None
+            or render_job.job_type != "docx_render"
+            or render_job.status != "queued"
+            or target_ver is None
+            or render_job.target_template_version_id is None
+            or render_job.expected_output_object_key is None
+        ):
+            await self._session.commit()
+            return
+
+        template_ver = await self._session.scalar(
+            select(TemplateVersion).where(
+                TemplateVersion.id == render_job.target_template_version_id
+            )
+        )
+        workspace = await self._session.scalar(
+            select(Workspace).where(Workspace.id == document.workspace_id)
+        )
+        if template_ver is None or workspace is None:
+            await self._session.commit()
+            await self._fail_running_render_job(
+                job_id=job_id,
+                error_code="TEMPLATE_INVALID",
+                safe_message="Templat atau workspace dokumen tidak ditemukan saat render.",
+            )
+            return
+
+        now = datetime.now(UTC)
+        render_job.status = "running"
+        render_job.started_at = render_job.started_at or now
+        render_job.updated_at = now
+
+        expected_output_key = render_job.expected_output_object_key
+        template_obj_key = template_ver.storage_object_key
+        template_ver_id = template_ver.id
+        mapping_dict: dict[str, str | None] = {
+            str(k): (str(v) if isinstance(v, str) else None)
+            for k, v in template_ver.mapping.items()
+        }
+        structured_content = dict(target_ver.structured_content)
+        document_metadata: dict[str, object] = {
+            "document_title": document.title,
+            "workspace_name": workspace.name,
+            "version_number": target_ver.version_number,
+            "approved_at": (
+                ensure_utc(target_ver.approved_at).strftime("%Y-%m-%d")
+                if target_ver.approved_at is not None
+                else ""
+            ),
+        }
+
+        await self._session.commit()
+        self._session.expunge_all()
+
+        worker_callback_path = f"{self._settings.api_v1_prefix}/internal/workers/callback"
+
+        try:
+            if template_ver_id == BUILTIN_NOTULEN_VERSION_ID:
+                ensure_builtin_template_storage(storage)
+            stored_tpl = storage.get_object(object_key=template_obj_key)
+            if stored_tpl is None:
+                await self._fail_running_render_job(
+                    job_id=job_id,
+                    error_code="TEMPLATE_INVALID",
+                    safe_message="Berkas DOCX templat tidak ditemukan di penyimpanan privat.",
+                )
+                return
+
+            if worker_http_client is not None or self._settings.worker_provider_mode == "http":
+                worker_path = f"{self._settings.api_v1_prefix}/internal/render-docx"
+                if worker_http_client is not None:
+                    base_origin = str(loopback_client.base_url).rstrip("/")
+                    endpoint_api_base = f"{base_origin}{self._settings.api_v1_prefix}"
+                    cb_url: str | None = f"{endpoint_api_base}/internal/workers/callback"
+                else:
+                    endpoint_api_base = self._settings.get_storage_endpoint_base_url().rstrip("/")
+                    cb_url = None
+
+                ranged_intent = build_signed_ranged_upload_url(
+                    object_key=expected_output_key,
+                    content_type=DOCX_CONTENT_TYPE,
+                    max_bytes=self._settings.max_upload_file_size_bytes,
+                    signing_secret=self._settings.internal_hmac_secret,
+                    endpoint_base_url=endpoint_api_base,
+                    ttl_seconds=300,
+                )
+                worker_req = {
+                    "job_id": str(job_id),
+                    "template_base64": base64.b64encode(stored_tpl.content).decode("ascii"),
+                    "mapping": mapping_dict,
+                    "structured_content": structured_content,
+                    "document_metadata": document_metadata,
+                    "output_object_key": expected_output_key,
+                    "upload_url": ranged_intent.upload_url,
+                    "deliver_callback": True,
+                    "callback_url": cb_url,
+                }
+                raw_req = json.dumps(worker_req, separators=(",", ":")).encode("utf-8")
+                req_headers = self._signed_post_headers(
+                    canonical_path=worker_path,
+                    raw_body=raw_req,
+                    event_id=f"wrkdisp-render-{uuid4()}",
+                )
+                if worker_http_client is not None:
+                    wrk_res = await worker_http_client.post(
+                        worker_path,
+                        content=raw_req,
+                        headers=req_headers,
+                    )
+                else:
+                    async with httpx.AsyncClient(
+                        base_url=self._settings.worker_base_url,
+                        timeout=self._settings.worker_timeout_seconds,
+                    ) as client:
+                        wrk_res = await client.post(
+                            worker_path,
+                            content=raw_req,
+                            headers=req_headers,
+                        )
+                if wrk_res.status_code >= 400:
+                    await self._fail_running_render_job(
+                        job_id=job_id,
+                        error_code="RENDER_FAILED",
+                        safe_message="Layanan render DOCX worker menolak permintaan.",
+                    )
+                return
+
+            rendered = render_meeting_minutes_docx(
+                template_bytes=stored_tpl.content,
+                mapping=mapping_dict,
+                structured_content=structured_content,
+                document_metadata=document_metadata,
+                max_file_size_bytes=self._settings.max_upload_file_size_bytes,
+                max_archive_expansion_ratio=self._settings.max_archive_expansion_ratio,
+                max_zip_entries=self._settings.max_zip_entries,
+            )
+            storage.put_object(
+                object_key=expected_output_key,
+                content=rendered.docx_bytes,
+                content_type=DOCX_CONTENT_TYPE,
+            )
+            cb_payload = WorkerCallbackRequest(
+                job_id=job_id,
+                job_type="docx_render",
+                event_type="completed",
+                external_execution_id=f"local-render-{uuid4()}",
+                output_object_key=expected_output_key,
+            )
+            cb_bytes = cb_payload.model_dump_json().encode("utf-8")
+            cb_res = await loopback_client.post(
+                worker_callback_path,
+                content=cb_bytes,
+                headers=self._signed_post_headers(
+                    canonical_path=worker_callback_path,
+                    raw_body=cb_bytes,
+                    event_id=f"locrnd-{uuid4()}",
+                ),
+            )
+            cb_res.raise_for_status()
+        except DocxTemplateError as exc:
+            fail_cb = WorkerCallbackRequest(
+                job_id=job_id,
+                job_type="docx_render",
+                event_type="failed",
+                external_execution_id=f"local-render-fail-{uuid4()}",
+                error_code=exc.code,
+                safe_error_message=exc.message[:255],
+            )
+            fail_bytes = fail_cb.model_dump_json().encode("utf-8")
+            fail_res = await loopback_client.post(
+                worker_callback_path,
+                content=fail_bytes,
+                headers=self._signed_post_headers(
+                    canonical_path=worker_callback_path,
+                    raw_body=fail_bytes,
+                    event_id=f"locrnd-fail-{uuid4()}",
+                ),
+            )
+            if fail_res.status_code >= 400:
+                await self._fail_running_render_job(
+                    job_id=job_id,
+                    error_code=exc.code,
+                    safe_message=exc.message,
+                )
+        except (httpx.HTTPError, AppError, ValueError):
+            await self._fail_running_render_job(
+                job_id=job_id,
+                error_code="RENDER_FAILED",
+                safe_message="Eksekusi render dokumen DOCX gagal dijalankan.",
+            )

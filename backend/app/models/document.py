@@ -346,6 +346,27 @@ class Job(Base):
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_document_version_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "document_versions.id",
+            name="fk_jobs_target_document_version_id",
+            ondelete="SET NULL",
+        ),
+        index=True,
+        nullable=True,
+    )
+    target_template_version_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "template_versions.id",
+            name="fk_jobs_target_template_version_id",
+            ondelete="SET NULL",
+        ),
+        index=True,
+        nullable=True,
+    )
+    expected_output_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -485,6 +506,67 @@ class UsageEvent(Base):
     estimated_cost_minor_units: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+class DocumentArtifact(Base):
+    """Immutable rendered DOCX artifact bound to document, version, template, and job."""
+
+    __tablename__ = "document_artifacts"
+    __table_args__ = (
+        CheckConstraint("size_bytes > 0", name="size_bytes_positive"),
+        Index(
+            "ix_document_artifacts_doc_ver_tpl",
+            "document_id",
+            "document_version_id",
+            "template_version_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("documents.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_versions.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    template_version_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("template_versions.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    job_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("jobs.id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=False,
+    )
+    storage_object_key: Mapped[str] = mapped_column(String(512), unique=True, nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

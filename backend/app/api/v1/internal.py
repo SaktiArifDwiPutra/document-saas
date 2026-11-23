@@ -11,6 +11,7 @@ from app.api.v1.deps import (
     get_gemini_provider,
     get_internal_workflow_service,
     get_n8n_http_client,
+    get_object_storage,
 )
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiResponse
@@ -23,6 +24,7 @@ from app.schemas.ai import (
 )
 from app.services.gemini import GeminiProvider
 from app.services.internal_workflow import InternalWorkflowService
+from app.services.storage import ObjectStorageService
 
 internal_router = APIRouter(prefix="/internal", tags=["internal"])
 usage_router = APIRouter(tags=["usage"])
@@ -61,6 +63,7 @@ async def receive_worker_callback(
     request: Request,
     internal_service: Annotated[InternalWorkflowService, Depends(get_internal_workflow_service)],
     settings: Annotated[Settings, Depends(get_settings)],
+    storage: Annotated[ObjectStorageService, Depends(get_object_storage)],
     gemini_provider: Annotated[GeminiProvider, Depends(get_gemini_provider)],
     n8n_http_client: Annotated[httpx.AsyncClient | None, Depends(get_n8n_http_client)],
     x_internal_timestamp: Annotated[str | None, Header()] = None,
@@ -75,11 +78,13 @@ async def receive_worker_callback(
         timestamp_header=x_internal_timestamp,
         event_id_header=x_internal_event_id,
         signature_header=x_internal_signature,
+        storage=storage,
     )
     if (
         settings.workflow_orchestrator_provider in ("python", "n8n")
         and data.result_status == "processed"
         and data.job_status == "completed"
+        and await internal_service.is_normalize_job(job_id=data.job_id)
     ):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=request.app),

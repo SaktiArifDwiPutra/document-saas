@@ -95,8 +95,12 @@ class Settings(BaseSettings):
     max_upload_file_size_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
     max_archive_expansion_ratio: int = Field(default=10, ge=1, le=100)
     max_zip_entries: int = Field(default=1000, ge=1, le=10000)
+    object_storage_mode: Literal["memory", "local", "r2"] | None = None
+    object_storage_local_dir: str = str(_REPO_ROOT / ".local-data" / "object-storage")
+    object_storage_public_base_url: str = "http://localhost:8000"
     object_storage_endpoint: str = "https://r2.local.invalid"
     object_storage_bucket: str = "document-saas-private"
+    download_url_ttl_seconds: int = Field(default=300, ge=30, le=900)
 
     # M6 AI document engine & internal workflow orchestration settings.
     source_bundle_ttl_seconds: int = Field(default=900, ge=60, le=3600)
@@ -170,6 +174,12 @@ class Settings(BaseSettings):
         if self.environment in ("staging", "production"):
             self.cookie_secure = True
             self.require_origin_or_referer = True
+            if self.object_storage_mode is None:
+                self.object_storage_mode = "r2"
+            if self.object_storage_mode != "r2":
+                raise ValueError(
+                    "Local or in-memory object storage is not permitted in staging/production"
+                )
             if _looks_like_placeholder(self.internal_hmac_secret):
                 raise ValueError(
                     "internal_hmac_secret cannot use a placeholder value in staging/production"
@@ -186,7 +196,15 @@ class Settings(BaseSettings):
                 raise ValueError("SQLite is not permitted in staging/production")
             if any("*" in origin for origin in self.cors_origins):
                 raise ValueError("Wildcard CORS origins are not permitted in staging/production")
+        elif self.object_storage_mode is None:
+            self.object_storage_mode = "local"
         return self
+
+    def get_storage_endpoint_base_url(self) -> str:
+        """Return base URL for signed upload/download endpoints based on configured mode."""
+        if self.object_storage_mode in ("local", "memory"):
+            return f"{self.object_storage_public_base_url.rstrip('/')}{self.api_v1_prefix}"
+        return f"{self.object_storage_endpoint.rstrip('/')}/{self.object_storage_bucket.strip('/')}"
 
     def get_rate_limit_scope_max_keys(self) -> dict[str, int]:
         """Return configured per-scope maximum key capacities."""

@@ -750,5 +750,511 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     expect(screen.queryByRole("button", { name: "Setujui Dokumen" })).not.toBeInTheDocument();
     expect(screen.getByLabelText(/Judul Rapat/i)).toBeDisabled();
   });
+
+  it("supports M8 template selection, Generate DOCX, artifact-gated Download, and switch invalidation", async () => {
+    const builtinVerId = "11111111-1111-4111-8111-111111110101";
+    const customVerId = "ver-org-custom-2";
+    const docState = {
+      id: "doc-m8-ui",
+      workspace_id: "ws-m8",
+      created_by_user_id: "u-m8",
+      document_type: "meeting_minutes",
+      title: "Notulen M8 UI",
+      status: "approved",
+      current_version_id: "ver-doc-1",
+      selected_template_version_id: builtinVerId,
+      approved_version_id: "ver-doc-1",
+      created_at: "2026-11-19T00:00:00Z",
+      updated_at: "2026-11-19T00:00:00Z",
+      current_version: {
+        id: "ver-doc-1",
+        document_id: "doc-m8-ui",
+        version_number: 1,
+        structured_content: {
+          meeting_title: "Rapat M8 UI",
+          meeting_date: "2026-11-19",
+          attendees: ["Sakti"],
+          agenda_items: ["Review M8"],
+          decisions: [{ decision: "Lanjut rilis" }],
+          action_items: [],
+          opinions: [],
+          proposals: [],
+          conflicts: [],
+          field_statuses: { meeting_title: "grounded", meeting_date: "grounded" },
+          provenance: [],
+        },
+        content_hash: "h".repeat(64),
+        created_by_user_id: "u-m8",
+        created_at: "2026-11-19T00:00:00Z",
+        approval_status: "approved",
+        approved_by_user_id: "u-m8",
+        approved_at: "2026-11-19T00:01:00Z",
+      },
+      sources_count: 1,
+      jobs: [] as Array<Record<string, unknown>>,
+      review_readiness: {
+        is_ready_for_approval: true,
+        missing_required_fields: [],
+        unresolved_conflict_fields: [],
+        blocking_issues: [],
+        optional_warnings: [],
+      },
+      latest_artifact: null as Record<string, unknown> | null,
+    };
+
+    const artifact = {
+      id: "art-1",
+      document_id: "doc-m8-ui",
+      document_version_id: "ver-doc-1",
+      template_version_id: builtinVerId,
+      job_id: "job-rnd-1",
+      filename: "notulen-m8-ui-v1.docx",
+      content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size_bytes: 24576,
+      content_hash: "f".repeat(64),
+      created_at: "2026-11-19T00:02:00Z",
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/me")) {
+        return Promise.resolve(
+          jsonOk({
+            id: "u-m8",
+            email: "m8@example.com",
+            display_name: "M8 User",
+            email_verified: true,
+            status: "active",
+            created_at: "2026-11-19T00:00:00Z",
+          }),
+        );
+      }
+      if (url.includes("/workspaces?")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [
+              {
+                id: "ws-m8",
+                name: "Org M8 UI",
+                type: "organization",
+                owner_user_id: "u-m8",
+                status: "active",
+                my_role: "owner",
+                created_at: "2026-11-19T00:00:00Z",
+                updated_at: "2026-11-19T00:00:00Z",
+              },
+            ],
+            page: 1,
+            page_size: 20,
+            total: 1,
+          }),
+        );
+      }
+      if (url.endsWith("/workspaces/ws-m8/templates")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [
+              {
+                id: "11111111-1111-4111-8111-111111110001",
+                workspace_id: null,
+                name: "Notulen Rapat Resmi v1",
+                document_type: "meeting_minutes",
+                description: null,
+                is_builtin: true,
+                status: "active",
+                created_by_user_id: null,
+                created_at: "2026-11-19T00:00:00Z",
+                updated_at: "2026-11-19T00:00:00Z",
+                latest_version: null,
+                published_version: {
+                  id: builtinVerId,
+                  template_id: "11111111-1111-4111-8111-111111110001",
+                  version_number: 1,
+                  storage_object_key: "builtin/v1.docx",
+                  content_hash: "a".repeat(64),
+                  placeholder_schema: { placeholders: [] },
+                  mapping: {},
+                  validation_status: "valid",
+                  created_at: "2026-11-19T00:00:00Z",
+                  published_at: "2026-11-19T00:00:00Z",
+                  archived_at: null,
+                },
+              },
+              {
+                id: "tpl-org-custom",
+                workspace_id: "ws-m8",
+                name: "Templat Direksi M8",
+                document_type: "meeting_minutes",
+                description: null,
+                is_builtin: false,
+                status: "active",
+                created_by_user_id: "u-m8",
+                created_at: "2026-11-19T00:00:00Z",
+                updated_at: "2026-11-19T00:00:00Z",
+                latest_version: null,
+                published_version: {
+                  id: customVerId,
+                  template_id: "tpl-org-custom",
+                  version_number: 2,
+                  storage_object_key: "workspaces/ws-m8/templates/custom.docx",
+                  content_hash: "b".repeat(64),
+                  placeholder_schema: { placeholders: [] },
+                  mapping: {},
+                  validation_status: "valid",
+                  created_at: "2026-11-19T00:00:00Z",
+                  published_at: "2026-11-19T00:00:00Z",
+                  archived_at: null,
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.includes("/workspaces/ws-m8/documents?")) {
+        return Promise.resolve(jsonOk({ items: [docState], total: 1, page: 1, page_size: 50 }));
+      }
+      if (url.endsWith("/documents/doc-m8-ui") && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonOk(docState));
+      }
+      if (url.endsWith("/documents/doc-m8-ui") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { selected_template_version_id?: string };
+        if (body.selected_template_version_id) {
+          docState.selected_template_version_id = body.selected_template_version_id;
+          docState.status = "approved";
+          docState.latest_artifact = null;
+        }
+        return Promise.resolve(jsonOk(docState));
+      }
+      if (url.endsWith("/documents/doc-m8-ui/generate") && init?.method === "POST") {
+        docState.status = "completed";
+        docState.latest_artifact = artifact;
+        docState.jobs = [
+          {
+            id: "job-rnd-1",
+            workspace_id: "ws-m8",
+            document_id: "doc-m8-ui",
+            job_type: "docx_render",
+            status: "completed",
+            source_bundle_id: null,
+            workflow_key: "docx_render_v1",
+            workflow_version: "v1",
+            workflow_provider: "python_worker",
+            attempt_count: 1,
+            started_at: "2026-11-19T00:02:00Z",
+            completed_at: "2026-11-19T00:02:05Z",
+            error_code: null,
+            safe_error_message: null,
+            created_at: "2026-11-19T00:02:00Z",
+            updated_at: "2026-11-19T00:02:05Z",
+          },
+        ];
+        return Promise.resolve(
+          jsonOk(
+            {
+              document_id: "doc-m8-ui",
+              document_status: "completed",
+              job: docState.jobs[0],
+              latest_artifact: artifact,
+            },
+            202,
+          ),
+        );
+      }
+      if (url.endsWith("/documents/doc-m8-ui/download") && init?.method === "GET") {
+        return Promise.resolve(
+          jsonOk({
+            document_id: "doc-m8-ui",
+            artifact,
+            download_url: "http://localhost:8000/api/v1/storage/presigned-download?sig=signed",
+            expires_at: "2026-11-19T00:07:00Z",
+          }),
+        );
+      }
+      if (url.endsWith("/documents/doc-m8-ui/sources")) {
+        return Promise.resolve(jsonOk({ items: [], total: 0 }));
+      }
+      if (url.endsWith("/documents/doc-m8-ui/versions")) {
+        return Promise.resolve(jsonOk({ items: [docState.current_version], total: 1 }));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<DocumentsPage />);
+    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
+      target: { value: "tok-m8" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("docx-export-panel")).toBeInTheDocument();
+    });
+
+    // Before generating DOCX, Download must be strictly disabled
+    const generateBtn = screen.getByRole("button", { name: "Generate DOCX" });
+    const downloadBtn = screen.getByRole("button", { name: "Unduh DOCX" });
+    expect(generateBtn).toBeEnabled();
+    expect(downloadBtn).toBeDisabled();
+
+    // Generate DOCX -> enables Download DOCX
+    fireEvent.click(generateBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/notulen-m8-ui-v1.docx/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unduh DOCX" })).toBeEnabled();
+    });
+
+    // Download DOCX calls GET /download and surfaces signed URL link
+    fireEvent.click(screen.getByRole("button", { name: "Unduh DOCX" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("link", { name: /Klik di sini jika unduhan otomatis tidak dimulai/i }),
+      ).toHaveAttribute(
+        "href",
+        "http://localhost:8000/api/v1/storage/presigned-download?sig=signed",
+      );
+    });
+
+    // Switching template on completed doc shows invalidation warning & re-disables Download
+    fireEvent.change(screen.getByLabelText("Pilih templat DOCX dokumen"), {
+      target: { value: customVerId },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Terapkan Templat" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Unduh DOCX" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Generate DOCX" })).toBeEnabled();
+    });
+  });
+
+  it("preserves historical template selection in select and refreshes rendering status", async () => {
+    const historicalTplVerId = "77777777-7777-4777-8777-777777777777";
+    const builtinVerId = "22222222-2222-4222-8222-222222222222";
+    const artifact = {
+      id: "art-poll-1",
+      document_id: "doc-poll",
+      document_version_id: "ver-poll-1",
+      template_version_id: historicalTplVerId,
+      object_key: "workspaces/ws-poll/documents/doc-poll/artifacts/render.docx",
+      filename: "notulen-poll-v1.docx",
+      content_type:
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size_bytes: 4096,
+      content_hash: "e".repeat(64),
+      created_at: "2026-11-23T09:05:00Z",
+    };
+
+    let pollCount = 0;
+    const baseDoc = {
+      id: "doc-poll",
+      workspace_id: "ws-poll",
+      created_by_user_id: "user-poll",
+      document_type: "meeting_minutes",
+      title: "Notulen Polling",
+      status: "rendering",
+      current_version_id: "ver-poll-1",
+      selected_template_version_id: historicalTplVerId,
+      approved_version_id: "ver-poll-1",
+      created_at: "2026-11-23T09:00:00Z",
+      updated_at: "2026-11-23T09:00:00Z",
+      current_version: {
+        id: "ver-poll-1",
+        document_id: "doc-poll",
+        version_number: 1,
+        structured_content: {
+          meeting_title: "Rapat Polling",
+          meeting_date: "2026-11-23",
+          attendees: ["Sakti"],
+          agenda_items: ["Status render"],
+          discussion_summary: "Ringkasan",
+          decisions: [{ decision: "OK", origin: "user_provided" }],
+          action_items: [],
+          field_statuses: { meeting_title: "user_provided", meeting_date: "user_provided" },
+          conflicts: [],
+          provenance: [],
+          warnings: [],
+        },
+        content_hash: "f".repeat(64),
+        created_by_user_id: "user-poll",
+        created_at: "2026-11-23T09:00:00Z",
+        approval_status: "approved",
+        approved_by_user_id: "user-poll",
+        approved_at: "2026-11-23T09:01:00Z",
+      },
+      sources_count: 1,
+      jobs: [
+        {
+          id: "job-render-1",
+          workspace_id: "ws-poll",
+          document_id: "doc-poll",
+          job_type: "docx_render",
+          status: "running",
+          workflow_key: "docx_render_v1",
+          workflow_version: "v1",
+          workflow_provider: "python_worker",
+          attempt_count: 1,
+          started_at: "2026-11-23T09:02:00Z",
+          completed_at: null,
+          error_code: null,
+          safe_error_message: null,
+          created_at: "2026-11-23T09:02:00Z",
+          updated_at: "2026-11-23T09:02:00Z",
+        },
+      ],
+      review_readiness: {
+        is_ready_for_approval: true,
+        missing_required_fields: [],
+        unresolved_conflict_fields: [],
+        blocking_issues: [],
+        optional_warnings: [],
+      },
+      latest_artifact: null,
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/auth/me")) {
+        return Promise.resolve(
+          jsonOk({
+            id: "user-poll",
+            email: "poll@example.com",
+            display_name: "Poll User",
+            email_verified: true,
+            status: "active",
+            created_at: "2026-11-23T09:00:00Z",
+          }),
+        );
+      }
+      if (url.includes("/workspaces?") || url.endsWith("/workspaces")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [
+              {
+                id: "ws-poll",
+                type: "organization",
+                name: "Org Poll",
+                owner_user_id: "user-poll",
+                status: "active",
+                my_role: "owner",
+                created_at: "2026-11-23T09:00:00Z",
+                updated_at: "2026-11-23T09:00:00Z",
+              },
+            ],
+            total: 1,
+            page: 1,
+            page_size: 20,
+          }),
+        );
+      }
+      if (url.includes("/workspaces/ws-poll/documents?")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [
+              {
+                id: baseDoc.id,
+                workspace_id: baseDoc.workspace_id,
+                created_by_user_id: baseDoc.created_by_user_id,
+                document_type: baseDoc.document_type,
+                title: baseDoc.title,
+                status: baseDoc.status,
+                current_version_id: baseDoc.current_version_id,
+                selected_template_version_id: baseDoc.selected_template_version_id,
+                approved_version_id: baseDoc.approved_version_id,
+                created_at: baseDoc.created_at,
+                updated_at: baseDoc.updated_at,
+              },
+            ],
+            total: 1,
+            page: 1,
+            page_size: 50,
+          }),
+        );
+      }
+      if (url.endsWith("/workspaces/ws-poll/templates")) {
+        return Promise.resolve(
+          jsonOk({
+            items: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                workspace_id: null,
+                name: "Notulen Rapat Resmi v1",
+                document_type: "meeting_minutes",
+                description: "Templat bawaan",
+                is_builtin: true,
+                status: "active",
+                created_by_user_id: null,
+                created_at: "2026-11-23T00:00:00Z",
+                updated_at: "2026-11-23T00:00:00Z",
+                latest_version: null,
+                published_version: {
+                  id: builtinVerId,
+                  template_id: "11111111-1111-4111-8111-111111111111",
+                  version_number: 1,
+                  storage_object_key: "builtin/notulen.docx",
+                  content_hash: "a".repeat(64),
+                  placeholder_schema: { placeholders: [] },
+                  mapping: {},
+                  validation_status: "valid",
+                  created_at: "2026-11-23T00:00:00Z",
+                  published_at: "2026-11-23T00:00:00Z",
+                  archived_at: null,
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/documents/doc-poll")) {
+        pollCount += 1;
+        if (pollCount >= 2) {
+          return Promise.resolve(
+            jsonOk({
+              ...baseDoc,
+              status: "completed",
+              latest_artifact: artifact,
+              jobs: [
+                {
+                  ...baseDoc.jobs[0],
+                  status: "completed",
+                  completed_at: "2026-11-23T09:05:00Z",
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(jsonOk(baseDoc));
+      }
+      if (url.endsWith("/documents/doc-poll/sources")) {
+        return Promise.resolve(jsonOk({ items: [], total: 0 }));
+      }
+      if (url.endsWith("/documents/doc-poll/versions")) {
+        return Promise.resolve(jsonOk({ items: [baseDoc.current_version], total: 1 }));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<DocumentsPage />);
+    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
+      target: { value: "tok-poll" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("docx-export-panel")).toBeInTheDocument();
+    });
+
+    const selectEl = screen.getByLabelText("Pilih templat DOCX dokumen") as HTMLSelectElement;
+    expect(selectEl.value).toBe(historicalTplVerId);
+    expect(screen.getByText(/Historis\/Diarsipkan/i)).toBeInTheDocument();
+
+    const refreshBtn = screen.getByRole("button", { name: "Muat Ulang Status" });
+    expect(refreshBtn).toBeEnabled();
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/notulen-poll-v1\.docx/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unduh DOCX" })).toBeEnabled();
+    });
+  });
 });
 

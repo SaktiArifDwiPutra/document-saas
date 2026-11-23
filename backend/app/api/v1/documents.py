@@ -4,7 +4,7 @@ from typing import Annotated
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 
 from app.api.v1.deps import (
     get_current_user,
@@ -29,6 +29,9 @@ from app.schemas.document import (
     DocumentSourceSubmitRequest,
     DocumentUpdateRequest,
     DocumentVersionListResponse,
+    DownloadDocumentResponse,
+    GenerateDocumentRequest,
+    GenerateDocumentResponse,
     JobResponse,
     ProcessDocumentRequest,
     ProcessDocumentResponse,
@@ -276,6 +279,69 @@ async def list_document_versions(
 ) -> ApiResponse[DocumentVersionListResponse]:
     """List immutable version snapshots of a document."""
     data = await document_service.list_versions(current_user, document_id=document_id)
+    return ApiResponse(data=data)
+
+
+@documents_router.post(
+    "/documents/{document_id}/generate",
+    response_model=ApiResponse[GenerateDocumentResponse],
+    status_code=202,
+)
+async def generate_document_docx(
+    document_id: UUID,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+    document_service: Annotated[DocumentService, Depends(get_document_service)],
+    internal_service: Annotated[InternalWorkflowService, Depends(get_internal_workflow_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    storage: Annotated[ObjectStorageService, Depends(get_object_storage)],
+    worker_http_client: Annotated[httpx.AsyncClient | None, Depends(get_worker_http_client)],
+    payload: GenerateDocumentRequest | None = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> ApiResponse[GenerateDocumentResponse]:
+    """Queue and dispatch DOCX rendering for an approved document version (0 AI credits)."""
+    data = await document_service.generate_document(
+        current_user,
+        document_id=document_id,
+        payload=payload or GenerateDocumentRequest(),
+        header_idempotency_key=idempotency_key,
+    )
+    if (
+        data.job.status == "queued"
+        and (
+            settings.workflow_orchestrator_provider in ("python", "n8n")
+            or settings.worker_provider_mode == "http"
+            or worker_http_client is not None
+        )
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=request.app),
+            base_url="http://internal-backend",
+        ) as loopback_client:
+            await internal_service.dispatch_docx_render_job(
+                job_id=data.job.id,
+                loopback_client=loopback_client,
+                storage=storage,
+                worker_http_client=worker_http_client,
+            )
+        data = await document_service.get_render_snapshot(
+            document_id=document_id,
+            job_id=data.job.id,
+        )
+    return ApiResponse(data=data)
+
+
+@documents_router.get(
+    "/documents/{document_id}/download",
+    response_model=ApiResponse[DownloadDocumentResponse],
+)
+async def get_document_download(
+    document_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    document_service: Annotated[DocumentService, Depends(get_document_service)],
+) -> ApiResponse[DownloadDocumentResponse]:
+    """Obtain a short-lived signed download URL for the current approved DOCX artifact."""
+    data = await document_service.get_download_url(current_user, document_id=document_id)
     return ApiResponse(data=data)
 
 

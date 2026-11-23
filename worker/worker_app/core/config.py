@@ -4,6 +4,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import Field, field_validator, model_validator
@@ -24,10 +25,48 @@ _ALLOWLISTED_ROOT_ENV_KEYS: tuple[str, ...] = (
     "backend_internal_base_url",
     "worker_callback_path",
     "internal_hmac_secret",
+    "internal_hmac_timestamp_tolerance_seconds",
+    "object_storage_endpoint",
+    "worker_allowed_upload_origins",
     "max_file_size_bytes",
     "max_archive_expansion_ratio",
     "max_zip_entries",
+    "worker_max_render_request_bytes",
+    "worker_max_normalize_request_bytes",
+    "worker_max_concurrent_jobs",
+    "worker_job_queue_wait_seconds",
+    "worker_job_timeout_seconds",
+    "worker_outbound_timeout_seconds",
+    "worker_replay_guard_max_entries",
 )
+
+
+def normalize_http_origin(url: str, *, require_base_url: bool = True) -> str:
+    """Validate an HTTP(S) URL and return its canonical scheme://host[:port] origin."""
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("URL contains empty or unsafe characters")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must use http or https with a valid host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain embedded userinfo credentials")
+    if parsed.fragment:
+        raise ValueError("URL must not contain a fragment")
+    if require_base_url and (parsed.query or parsed.path not in ("", "/")):
+        raise ValueError("Configured base origin must not include path or query string")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("URL contains an invalid port") from exc
+
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
 
 
 def _looks_like_placeholder(value: str) -> bool:
@@ -70,11 +109,27 @@ class WorkerSettings(BaseSettings):
     backend_internal_base_url: str = "http://localhost:8000"
     worker_callback_path: str = "/api/v1/internal/workers/callback"
     internal_hmac_secret: str = "replace-with-local-dev-hmac-secret-minimum-32-chars"
+    internal_hmac_timestamp_tolerance_seconds: int = Field(default=300, ge=30, le=300)
 
-    # Upload and archive safety bounds
+    # Allowlisted origins for signed artifact PUT uploads and callbacks (SSRF defense).
+    object_storage_endpoint: str | None = None
+    worker_allowed_upload_origins: list[str] = Field(default_factory=list)
+
+    # Upload, archive, request-body, concurrency, and timeout bounds.
     max_file_size_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
     max_archive_expansion_ratio: int = Field(default=10, ge=1, le=100)
     max_zip_entries: int = Field(default=1000, ge=1, le=10000)
+    worker_max_render_request_bytes: int = Field(
+        default=16 * 1024 * 1024, ge=4096, le=32 * 1024 * 1024
+    )
+    worker_max_normalize_request_bytes: int = Field(
+        default=70 * 1024 * 1024, ge=4096, le=100 * 1024 * 1024
+    )
+    worker_max_concurrent_jobs: int = Field(default=4, ge=1, le=64)
+    worker_job_queue_wait_seconds: float = Field(default=2.0, ge=0.05, le=30.0)
+    worker_job_timeout_seconds: float = Field(default=25.0, ge=0.1, le=120.0)
+    worker_outbound_timeout_seconds: float = Field(default=10.0, ge=0.5, le=60.0)
+    worker_replay_guard_max_entries: int = Field(default=10_000, ge=10, le=1_000_000)
 
     @model_validator(mode="before")
     @classmethod
@@ -94,6 +149,34 @@ class WorkerSettings(BaseSettings):
             if key not in existing_lower and key not in env_lower:
                 merged[key] = value
         return merged
+
+    @field_validator("backend_internal_base_url")
+    @classmethod
+    def validate_backend_internal_base_url(cls, value: str) -> str:
+        return normalize_http_origin(value, require_base_url=True)
+
+    @field_validator("object_storage_endpoint")
+    @classmethod
+    def validate_object_storage_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return normalize_http_origin(cleaned, require_base_url=True)
+
+    @field_validator("worker_allowed_upload_origins", mode="before")
+    @classmethod
+    def normalize_allowed_upload_origins(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw_items = [item.strip() for item in value.split(",") if item.strip()]
+        elif isinstance(value, list):
+            raw_items = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            raise ValueError("worker_allowed_upload_origins must be a list of HTTP(S) origins")
+        return [normalize_http_origin(item, require_base_url=True) for item in raw_items]
 
     @field_validator("worker_callback_path")
     @classmethod
@@ -119,6 +202,21 @@ class WorkerSettings(BaseSettings):
                 "internal_hmac_secret cannot use a placeholder value in staging/production"
             )
         return self
+
+    def get_allowed_callback_origins(self) -> set[str]:
+        """Return normalized origins permitted for signed Worker callbacks."""
+        return {normalize_http_origin(self.backend_internal_base_url, require_base_url=True)}
+
+    def get_allowed_upload_origins(self) -> set[str]:
+        """Return normalized origins permitted for signed artifact PUT uploads."""
+        origins: set[str] = set(self.worker_allowed_upload_origins)
+        if self.object_storage_endpoint is not None:
+            origins.add(normalize_http_origin(self.object_storage_endpoint, require_base_url=True))
+        if self.environment in ("local", "test"):
+            origins.add(
+                normalize_http_origin(self.backend_internal_base_url, require_base_url=True)
+            )
+        return origins
 
 
 @lru_cache(maxsize=1)

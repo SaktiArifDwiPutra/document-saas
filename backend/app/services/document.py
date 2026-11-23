@@ -33,6 +33,7 @@ from app.models.auth import User
 from app.models.credit import CreditReservation
 from app.models.document import (
     Document,
+    DocumentArtifact,
     DocumentSource,
     DocumentVersion,
     Job,
@@ -44,6 +45,7 @@ from app.schemas.document import (
     ApprovalStatus,
     ApproveDocumentRequest,
     DeleteDocumentResponse,
+    DocumentArtifactResponse,
     DocumentCreateRequest,
     DocumentDetailResponse,
     DocumentListResponse,
@@ -56,6 +58,9 @@ from app.schemas.document import (
     DocumentUpdateRequest,
     DocumentVersionListResponse,
     DocumentVersionResponse,
+    DownloadDocumentResponse,
+    GenerateDocumentRequest,
+    GenerateDocumentResponse,
     JobResponse,
     JobStatus,
     JobType,
@@ -74,6 +79,11 @@ from app.schemas.document import (
     SourceValidationStatus,
     UploadIntentRequest,
     UploadIntentResponse,
+)
+from app.services.builtin_templates import (
+    BUILTIN_NOTULEN_VERSION_ID,
+    build_artifact_filename,
+    ensure_builtin_templates_seeded,
 )
 from app.services.credit import CreditService
 from app.services.storage import ObjectStorageService
@@ -358,6 +368,21 @@ def _to_source_response(source: DocumentSource) -> DocumentSourceResponse:
     )
 
 
+def _to_artifact_response(artifact: DocumentArtifact) -> DocumentArtifactResponse:
+    return DocumentArtifactResponse(
+        id=artifact.id,
+        document_id=artifact.document_id,
+        document_version_id=artifact.document_version_id,
+        template_version_id=artifact.template_version_id,
+        job_id=artifact.job_id,
+        filename=artifact.filename,
+        content_type=artifact.content_type,
+        size_bytes=artifact.size_bytes,
+        content_hash=artifact.content_hash,
+        created_at=ensure_utc(artifact.created_at),
+    )
+
+
 def _to_job_response(job: Job) -> JobResponse:
     return JobResponse(
         id=job.id,
@@ -366,6 +391,8 @@ def _to_job_response(job: Job) -> JobResponse:
         job_type=cast(JobType, job.job_type),
         status=cast(JobStatus, job.status),
         source_bundle_id=job.source_bundle_id,
+        target_document_version_id=job.target_document_version_id,
+        target_template_version_id=job.target_template_version_id,
         workflow_key=job.workflow_key,
         workflow_version=job.workflow_version,
         workflow_provider=job.workflow_provider,
@@ -414,7 +441,11 @@ class DocumentService:
         *,
         workspace: Workspace,
         template_version_id: UUID,
+        document_type: str = "meeting_minutes",
+        actor: User | None = None,
     ) -> TemplateVersion:
+        if template_version_id == BUILTIN_NOTULEN_VERSION_ID:
+            await ensure_builtin_templates_seeded(self._session, self._storage, commit=False)
         row = (
             await self._session.execute(
                 select(TemplateVersion, Template)
@@ -436,6 +467,26 @@ class DocumentService:
                 status_code=409,
             )
         if not template.is_builtin and template.workspace_id != workspace.id:
+            if (
+                workspace.type == "personal"
+                and actor is not None
+                and template.workspace_id is not None
+            ):
+                is_tpl_member = await self._session.scalar(
+                    select(WorkspaceMember.id).where(
+                        WorkspaceMember.workspace_id == template.workspace_id,
+                        WorkspaceMember.user_id == actor.id,
+                        WorkspaceMember.status == "active",
+                    )
+                )
+                if is_tpl_member is not None:
+                    raise AppError(
+                        code="FORBIDDEN",
+                        message=(
+                            "Workspace pribadi hanya dapat menggunakan templat bawaan aplikasi."
+                        ),
+                        status_code=403,
+                    )
             raise AppError(
                 code="NOT_FOUND",
                 message="Versi templat tidak ditemukan di workspace ini.",
@@ -446,6 +497,24 @@ class DocumentService:
                 code="FORBIDDEN",
                 message="Workspace pribadi hanya dapat menggunakan templat bawaan aplikasi.",
                 status_code=403,
+            )
+        if template.document_type != document_type:
+            raise AppError(
+                code="TEMPLATE_INVALID",
+                message="Tipe dokumen templat tidak sesuai dengan dokumen ini.",
+                status_code=422,
+            )
+        if version.validation_status != "valid":
+            raise AppError(
+                code="TEMPLATE_INVALID",
+                message="Versi templat belum lolos validasi DOCX dan tidak dapat digunakan.",
+                status_code=422,
+            )
+        if version.published_at is None:
+            raise AppError(
+                code="CONFLICT",
+                message="Versi templat belum dipublikasikan dan tidak dapat dipilih.",
+                status_code=409,
             )
         return version
 
@@ -578,6 +647,7 @@ class DocumentService:
             await self._validate_selected_template_version(
                 workspace=workspace,
                 template_version_id=payload.selected_template_version_id,
+                actor=actor,
             )
 
         now = datetime.now(UTC)
@@ -669,6 +739,10 @@ class DocumentService:
                 .order_by(Job.created_at.desc(), Job.id.desc())
             )
         ).all()
+        eligible_artifact = await self._find_current_eligible_artifact(
+            document=document,
+            current_version=current_version,
+        )
         summary = _to_document_summary(document)
         readiness = (
             evaluate_meeting_minutes_readiness(
@@ -683,6 +757,45 @@ class DocumentService:
             sources_count=sources_count,
             jobs=[_to_job_response(job) for job in jobs],
             review_readiness=readiness,
+            latest_artifact=_to_artifact_response(eligible_artifact)
+            if eligible_artifact is not None
+            else None,
+        )
+
+    async def _find_current_eligible_artifact(
+        self,
+        *,
+        document: Document,
+        current_version: DocumentVersion | None,
+    ) -> DocumentArtifact | None:
+        """Return latest DOCX artifact ONLY when all 5 M8 eligibility invariants hold."""
+        if document.status != "completed":
+            return None
+        if (
+            document.approved_version_id is None
+            or document.current_version_id is None
+            or document.approved_version_id != document.current_version_id
+        ):
+            return None
+        if current_version is None or current_version.approval_status != "approved":
+            return None
+        if document.selected_template_version_id is None:
+            return None
+
+        return await self._session.scalar(
+            select(DocumentArtifact)
+            .join(Job, Job.id == DocumentArtifact.job_id)
+            .where(
+                DocumentArtifact.workspace_id == document.workspace_id,
+                DocumentArtifact.document_id == document.id,
+                DocumentArtifact.document_version_id == document.approved_version_id,
+                DocumentArtifact.template_version_id == document.selected_template_version_id,
+                Job.job_type == "docx_render",
+                Job.status == "completed",
+            )
+            .order_by(DocumentArtifact.created_at.desc(), DocumentArtifact.id.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
         )
 
     async def _normalize_and_validate_review_content(
@@ -1279,11 +1392,17 @@ class DocumentService:
                 status_code=409,
             )
 
+        old_template_version_id = document.selected_template_version_id
+        template_changed = False
         if payload.selected_template_version_id is not None:
             await self._validate_selected_template_version(
                 workspace=workspace,
                 template_version_id=payload.selected_template_version_id,
+                document_type=document.document_type,
+                actor=actor,
             )
+            if payload.selected_template_version_id != old_template_version_id:
+                template_changed = True
             document.selected_template_version_id = payload.selected_template_version_id
 
         if payload.title is not None:
@@ -1363,12 +1482,27 @@ class DocumentService:
                 document.current_version_id = new_version.id
                 new_version_id = new_version.id
 
+        if template_changed and created_version_number is None and document.status == "completed":
+            # Switching only the template on an already-rendered document invalidates current
+            # download eligibility while keeping the approved version and historical artifacts.
+            document.status = "approved"
+
         document.updated_at = now
         audit_meta: dict[str, object] = {
             "versioned_edit": created_version_number is not None,
             "previous_status": previous_status,
             "approval_invalidated": approval_invalidated,
+            "template_changed": template_changed,
         }
+        if template_changed:
+            audit_meta["old_template_version_id"] = (
+                str(old_template_version_id) if old_template_version_id else None
+            )
+            audit_meta["new_template_version_id"] = (
+                str(document.selected_template_version_id)
+                if document.selected_template_version_id
+                else None
+            )
         if created_version_number is not None:
             audit_meta["version_number"] = created_version_number
         if superseded_version_id is not None:
@@ -1566,10 +1700,7 @@ class DocumentService:
             document_id=document_id,
             filename=clean_name,
         )
-        endpoint_base = (
-            f"{self._settings.object_storage_endpoint.rstrip('/')}/"
-            f"{self._settings.object_storage_bucket.strip('/')}"
-        )
+        endpoint_base = self._settings.get_storage_endpoint_base_url()
         intent = self._storage.create_upload_intent(
             object_key=object_key,
             content_type=normalized_mime,
@@ -2095,3 +2226,357 @@ class DocumentService:
             expected_workspace_id=job.workspace_id,
         )
         return _to_job_response(job)
+
+    async def generate_document(
+        self,
+        actor: User,
+        *,
+        document_id: UUID,
+        payload: GenerateDocumentRequest,
+        header_idempotency_key: str | None = None,
+    ) -> GenerateDocumentResponse:
+        """Queue or idempotently retrieve a DOCX render job (zero additional AI charge)."""
+        # Canonical lock #1: Document
+        document, workspace, _ = await self._require_authorized_document(
+            actor,
+            document_id=document_id,
+            action="generate",
+            lock_document=True,
+        )
+        if document.status in ("archived", "processing"):
+            raise AppError(
+                code="INVALID_JOB_STATE",
+                message="Dokumen tidak berada dalam status yang dapat dirender ke DOCX.",
+                status_code=409,
+            )
+
+        if document.selected_template_version_id is None:
+            seeded = await ensure_builtin_templates_seeded(
+                self._session,
+                self._storage,
+                commit=False,
+            )
+            document.selected_template_version_id = seeded.id
+
+        template_version = await self._validate_selected_template_version(
+            workspace=workspace,
+            template_version_id=document.selected_template_version_id,
+            document_type=document.document_type,
+            actor=actor,
+        )
+
+        # Canonical lock #2: DocumentVersion (strict approval binding)
+        if (
+            document.approved_version_id is None
+            or document.current_version_id is None
+            or document.approved_version_id != document.current_version_id
+        ):
+            raise AppError(
+                code="APPROVAL_REQUIRED",
+                message="Dokumen harus disetujui terlebih dahulu sebelum dirender ke DOCX.",
+                status_code=409,
+            )
+
+        approved_version = await self._session.scalar(
+            select(DocumentVersion)
+            .where(
+                DocumentVersion.id == document.approved_version_id,
+                DocumentVersion.document_id == document.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if approved_version is None or approved_version.approval_status != "approved":
+            raise AppError(
+                code="APPROVAL_REQUIRED",
+                message="Persetujuan aktif untuk versi dokumen saat ini tidak valid.",
+                status_code=409,
+            )
+
+        # Canonical lock #3: Job
+        raw_key = header_idempotency_key or payload.idempotency_key
+        scoped_key: str | None = None
+        if raw_key is not None and raw_key.strip():
+            scoped_key = f"render:{raw_key.strip()}"[:128]
+            existing_idem_job = await self._session.scalar(
+                select(Job)
+                .where(
+                    Job.workspace_id == document.workspace_id,
+                    Job.idempotency_key == scoped_key,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if existing_idem_job is not None:
+                if (
+                    existing_idem_job.document_id != document.id
+                    or existing_idem_job.job_type != "docx_render"
+                    or existing_idem_job.target_document_version_id != approved_version.id
+                    or existing_idem_job.target_template_version_id != template_version.id
+                ):
+                    raise AppError(
+                        code="IDEMPOTENCY_CONFLICT",
+                        message="Idempotency key sudah digunakan untuk target render berbeda.",
+                        status_code=409,
+                    )
+                eligible = await self._find_current_eligible_artifact(
+                    document=document,
+                    current_version=approved_version,
+                )
+                return GenerateDocumentResponse(
+                    document_id=document.id,
+                    document_status=cast(DocumentStatus, document.status),
+                    job=_to_job_response(existing_idem_job),
+                    latest_artifact=_to_artifact_response(eligible) if eligible else None,
+                )
+
+        active_jobs = (
+            await self._session.scalars(
+                select(Job)
+                .where(
+                    Job.document_id == document.id,
+                    Job.status.in_(ACTIVE_JOB_STATUSES),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        for active in active_jobs:
+            if (
+                active.job_type == "docx_render"
+                and active.target_document_version_id == approved_version.id
+                and active.target_template_version_id == template_version.id
+            ):
+                return GenerateDocumentResponse(
+                    document_id=document.id,
+                    document_status=cast(DocumentStatus, document.status),
+                    job=_to_job_response(active),
+                    latest_artifact=None,
+                )
+            raise AppError(
+                code="INVALID_JOB_STATE",
+                message="Masih ada job render atau pemrosesan aktif pada dokumen ini.",
+                status_code=409,
+            )
+
+        if document.status == "rendering":
+            raise AppError(
+                code="INVALID_JOB_STATE",
+                message="Dokumen sedang dalam status rendering.",
+                status_code=409,
+            )
+
+        now = datetime.now(UTC)
+        job_id = uuid4()
+        artifact_filename = build_artifact_filename(
+            document.title,
+            approved_version.version_number,
+        )
+        expected_key = self._storage.build_artifact_key(
+            workspace_id=document.workspace_id,
+            document_id=document.id,
+            job_id=job_id,
+            filename=artifact_filename,
+        )
+        render_job = Job(
+            id=job_id,
+            workspace_id=document.workspace_id,
+            document_id=document.id,
+            job_type="docx_render",
+            status="queued",
+            source_bundle_id=None,
+            workflow_key="docx_render_v1",
+            workflow_version="v1",
+            workflow_provider=(
+                "python_worker"
+                if self._settings.worker_provider_mode == "http"
+                else "python_local"
+            ),
+            idempotency_key=scoped_key or f"render:{job_id}",
+            target_document_version_id=approved_version.id,
+            target_template_version_id=template_version.id,
+            expected_output_object_key=expected_key,
+            created_at=now,
+            updated_at=now,
+        )
+        self._session.add(render_job)
+        document.status = "rendering"
+        document.updated_at = now
+
+        workspace_id_val = document.workspace_id
+        document_id_val = document.id
+        approved_ver_id_val = approved_version.id
+        template_ver_id_val = template_version.id
+
+        record_workspace_audit(
+            self._session,
+            workspace_id=workspace_id_val,
+            actor_user_id=actor.id,
+            action="documents.render_requested",
+            resource_type="document",
+            resource_id=str(document_id_val),
+            metadata={
+                "job_id": str(job_id),
+                "document_version_id": str(approved_ver_id_val),
+                "template_version_id": str(template_ver_id_val),
+            },
+        )
+        try:
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            if scoped_key is not None:
+                existing_job = await self._session.scalar(
+                    select(Job).where(
+                        Job.workspace_id == workspace_id_val,
+                        Job.idempotency_key == scoped_key,
+                    )
+                )
+                if (
+                    existing_job is not None
+                    and existing_job.document_id == document_id_val
+                    and existing_job.job_type == "docx_render"
+                    and existing_job.target_document_version_id == approved_ver_id_val
+                    and existing_job.target_template_version_id == template_ver_id_val
+                ):
+                    reloaded_doc = await self._session.scalar(
+                        select(Document).where(Document.id == document_id_val)
+                    )
+                    reloaded_ver = await self._session.scalar(
+                        select(DocumentVersion).where(DocumentVersion.id == approved_ver_id_val)
+                    )
+                    eligible = (
+                        await self._find_current_eligible_artifact(
+                            document=reloaded_doc,
+                            current_version=reloaded_ver,
+                        )
+                        if reloaded_doc is not None
+                        else None
+                    )
+                    return GenerateDocumentResponse(
+                        document_id=document_id_val,
+                        document_status=cast(
+                            DocumentStatus,
+                            reloaded_doc.status if reloaded_doc else "rendering",
+                        ),
+                        job=_to_job_response(existing_job),
+                        latest_artifact=_to_artifact_response(eligible) if eligible else None,
+                    )
+            raise AppError(
+                code="IDEMPOTENCY_CONFLICT",
+                message="Idempotency key sudah digunakan pada permintaan render lain.",
+                status_code=409,
+            ) from exc
+
+        return await self.get_render_snapshot(document_id=document_id_val, job_id=job_id)
+
+    async def get_render_snapshot(
+        self,
+        *,
+        document_id: UUID,
+        job_id: UUID,
+    ) -> GenerateDocumentResponse:
+        """Reload freshly committed document, DOCX render job, and eligible artifact."""
+        document = await self._session.scalar(
+            select(Document)
+            .where(Document.id == document_id)
+            .execution_options(populate_existing=True)
+        )
+        assert document is not None
+        job = await self._session.scalar(
+            select(Job)
+            .where(Job.id == job_id, Job.document_id == document_id)
+            .execution_options(populate_existing=True)
+        )
+        assert job is not None
+        current_version: DocumentVersion | None = None
+        if document.current_version_id is not None:
+            current_version = await self._session.scalar(
+                select(DocumentVersion)
+                .where(
+                    DocumentVersion.id == document.current_version_id,
+                    DocumentVersion.document_id == document.id,
+                )
+                .execution_options(populate_existing=True)
+            )
+        eligible = await self._find_current_eligible_artifact(
+            document=document,
+            current_version=current_version,
+        )
+        return GenerateDocumentResponse(
+            document_id=document.id,
+            document_status=cast(DocumentStatus, document.status),
+            job=_to_job_response(job),
+            latest_artifact=_to_artifact_response(eligible) if eligible else None,
+        )
+
+    async def get_download_url(
+        self,
+        actor: User,
+        *,
+        document_id: UUID,
+    ) -> DownloadDocumentResponse:
+        """Issue a short-lived signed download URL ONLY when all artifact invariants pass."""
+        document, _, _ = await self._require_authorized_document(
+            actor,
+            document_id=document_id,
+            action="view",
+        )
+        current_version: DocumentVersion | None = None
+        if document.current_version_id is not None:
+            current_version = await self._session.scalar(
+                select(DocumentVersion).where(
+                    DocumentVersion.id == document.current_version_id,
+                    DocumentVersion.document_id == document.id,
+                )
+            )
+
+        artifact = await self._find_current_eligible_artifact(
+            document=document,
+            current_version=current_version,
+        )
+        if artifact is None:
+            raise AppError(
+                code="CONFLICT",
+                message=(
+                    "Belum ada artefak DOCX terbaru yang cocok dengan versi disetujui "
+                    "dan templat terpilih. Silakan jalankan Generate DOCX terlebih dahulu."
+                ),
+                status_code=409,
+            )
+
+        if not self._storage.object_exists(object_key=artifact.storage_object_key):
+            raise AppError(
+                code="NOT_FOUND",
+                message="Berkas artefak DOCX tidak ditemukan di penyimpanan privat.",
+                status_code=404,
+            )
+
+        presigned = self._storage.create_download_url(
+            object_key=artifact.storage_object_key,
+            filename=artifact.filename,
+            content_type=artifact.content_type,
+            signing_secret=self._settings.internal_hmac_secret,
+            endpoint_base_url=self._settings.get_storage_endpoint_base_url(),
+            ttl_seconds=self._settings.download_url_ttl_seconds,
+        )
+        record_workspace_audit(
+            self._session,
+            workspace_id=document.workspace_id,
+            actor_user_id=actor.id,
+            action="documents.downloaded",
+            resource_type="document_artifact",
+            resource_id=str(artifact.id),
+            metadata={
+                "document_id": str(document.id),
+                "document_version_id": str(artifact.document_version_id),
+                "template_version_id": str(artifact.template_version_id),
+            },
+        )
+        await self._session.commit()
+        return DownloadDocumentResponse(
+            document_id=document.id,
+            artifact=_to_artifact_response(artifact),
+            download_url=presigned.download_url,
+            expires_at=ensure_utc(presigned.expires_at),
+        )

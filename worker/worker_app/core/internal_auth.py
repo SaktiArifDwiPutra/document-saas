@@ -1,12 +1,48 @@
-"""Internal HMAC-SHA256 callback signing utilities for the Python Worker."""
+"""Internal HMAC-SHA256 callback signing and replay protection for the Python Worker."""
 
 import hashlib
 import hmac
+import re
+import threading
 import time
+
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_HEX_SIG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class WorkerAuthError(ValueError):
-    """Raised when worker callback signing arguments are invalid."""
+    """Raised when worker callback signing or internal request verification fails."""
+
+
+class WorkerReplayGuard:
+    """Thread-safe bounded in-process replay guard for internal HMAC event_id values."""
+
+    def __init__(self, *, tolerance_seconds: int = 300, max_entries: int = 10_000) -> None:
+        self._tolerance_seconds = tolerance_seconds
+        self._max_entries = max_entries
+        self._seen_events: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def check_and_record(
+        self,
+        *,
+        event_id: str,
+        timestamp: int,
+        now_timestamp: int,
+    ) -> None:
+        """Reject replayed event_ids within window and fail closed if cache reaches capacity."""
+        normalized_event_id = event_id.strip()
+        with self._lock:
+            cutoff = now_timestamp - self._tolerance_seconds
+            expired = [eid for eid, ts in self._seen_events.items() if ts < cutoff]
+            for eid in expired:
+                del self._seen_events[eid]
+
+            if normalized_event_id in self._seen_events:
+                raise WorkerAuthError("Replayed internal event_id detected")
+            if len(self._seen_events) >= self._max_entries:
+                raise WorkerAuthError("Worker replay guard capacity exceeded")
+            self._seen_events[normalized_event_id] = timestamp
 
 
 def build_canonical_message(
@@ -98,10 +134,18 @@ def verify_internal_request(
     raw_body: bytes | str = b"",
     tolerance_seconds: int = 300,
     now_timestamp: int | None = None,
+    replay_guard: WorkerReplayGuard | None = None,
 ) -> None:
-    """Verify incoming signed internal request using constant-time digest comparison."""
-    if not provided_signature.strip():
+    """Verify incoming signed internal request using constant-time digest and replay protection."""
+    cleaned_sig = provided_signature.strip()
+    if not cleaned_sig:
         raise WorkerAuthError("Missing HMAC signature")
+    if not _HEX_SIG_RE.fullmatch(cleaned_sig):
+        raise WorkerAuthError("Malformed HMAC signature format")
+
+    normalized_event_id = event_id.strip()
+    if not _EVENT_ID_RE.fullmatch(normalized_event_id):
+        raise WorkerAuthError("Malformed event_id header")
 
     current_ts = int(time.time()) if now_timestamp is None else now_timestamp
     if abs(current_ts - timestamp) > tolerance_seconds:
@@ -110,10 +154,17 @@ def verify_internal_request(
     expected = sign_internal_request(
         secret=secret,
         timestamp=timestamp,
-        event_id=event_id,
+        event_id=normalized_event_id,
         method=method,
         canonical_path=canonical_path,
         raw_body=raw_body,
     )
-    if not hmac.compare_digest(expected, provided_signature.strip().lower()):
+    if not hmac.compare_digest(expected, cleaned_sig.lower()):
         raise WorkerAuthError("Invalid internal HMAC signature")
+
+    if replay_guard is not None:
+        replay_guard.check_and_record(
+            event_id=normalized_event_id,
+            timestamp=timestamp,
+            now_timestamp=current_ts,
+        )

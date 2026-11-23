@@ -325,6 +325,21 @@ class DocumentSourceResponse(BaseModel):
     created_at: datetime
 
 
+class DocumentArtifactResponse(BaseModel):
+    """Rendered DOCX artifact bound to an exact approved version and template version."""
+
+    id: UUID
+    document_id: UUID
+    document_version_id: UUID
+    template_version_id: UUID
+    job_id: UUID
+    filename: str
+    content_type: str
+    size_bytes: int
+    content_hash: str
+    created_at: datetime
+
+
 class JobResponse(BaseModel):
     """Safe public representation of an asynchronous job."""
 
@@ -334,6 +349,8 @@ class JobResponse(BaseModel):
     job_type: JobType
     status: JobStatus
     source_bundle_id: UUID | None
+    target_document_version_id: UUID | None = None
+    target_template_version_id: UUID | None = None
     workflow_key: str
     workflow_version: str
     workflow_provider: str
@@ -363,12 +380,13 @@ class DocumentSummaryResponse(BaseModel):
 
 
 class DocumentDetailResponse(DocumentSummaryResponse):
-    """Document detail including current version snapshot, source count, jobs, and readiness."""
+    """Document detail including current version snapshot, source count, jobs, and artifact."""
 
     current_version: DocumentVersionResponse | None
     sources_count: int
     jobs: list[JobResponse]
     review_readiness: DocumentReviewReadiness | None = None
+    latest_artifact: DocumentArtifactResponse | None = None
 
 
 class DocumentListResponse(BaseModel):
@@ -399,7 +417,7 @@ class UploadIntentResponse(BaseModel):
 
     object_key: str
     upload_url: str
-    method: str
+    method: Literal["PUT"] = "PUT"
     required_headers: dict[str, str]
     expires_at: datetime
     max_file_size_bytes: int
@@ -421,4 +439,36 @@ class DeleteDocumentResponse(BaseModel):
     id: UUID
     status: Literal["archived"]
     deleted_at: datetime
+
+
+class GenerateDocumentRequest(BaseModel):
+    """Request to queue or idempotently retrieve a DOCX render job."""
+
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_render_key(cls, value: str | None) -> str | None:
+        """Trim optional idempotency key."""
+        if value is None:
+            return None
+        return _strip_non_empty(value, "Idempotency key")
+
+
+class GenerateDocumentResponse(BaseModel):
+    """Result of queueing or running an asynchronous DOCX render job."""
+
+    document_id: UUID
+    document_status: DocumentStatus
+    job: JobResponse
+    latest_artifact: DocumentArtifactResponse | None = None
+
+
+class DownloadDocumentResponse(BaseModel):
+    """Short-lived signed download URL bound to the verified eligible DOCX artifact."""
+
+    document_id: UUID
+    artifact: DocumentArtifactResponse
+    download_url: str
+    expires_at: datetime
 

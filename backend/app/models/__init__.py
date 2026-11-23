@@ -4,6 +4,7 @@ from app.models.auth import AuthActionToken, AuthSession, User
 from app.models.credit import CreditPackage, CreditReservation, CreditTransaction, CreditWallet
 from app.models.document import (
     Document,
+    DocumentArtifact,
     DocumentSource,
     DocumentVersion,
     Job,
@@ -24,6 +25,7 @@ __all__ = [
     "CreditTransaction",
     "CreditWallet",
     "Document",
+    "DocumentArtifact",
     "DocumentSource",
     "DocumentVersion",
     "Invitation",

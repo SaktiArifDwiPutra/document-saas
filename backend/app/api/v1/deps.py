@@ -25,12 +25,18 @@ from app.services.gemini import (
     HttpGeminiProvider,
 )
 from app.services.internal_workflow import InternalWorkflowService
-from app.services.storage import InMemoryObjectStorage, ObjectStorageService
+from app.services.storage import (
+    InMemoryObjectStorage,
+    LocalDiskObjectStorage,
+    ObjectStorageService,
+)
+from app.services.template import TemplateService
 from app.services.workspace import WorkspaceService
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _default_email_service = StubEmailService()
-_default_object_storage = InMemoryObjectStorage()
+_default_memory_storage = InMemoryObjectStorage()
+_local_storage_instances: dict[tuple[str, str], LocalDiskObjectStorage] = {}
 _default_internal_replay_guard: InMemoryReplayGuard | None = None
 _default_rate_limiter: SlidingWindowRateLimiter | None = None
 
@@ -52,9 +58,29 @@ def get_email_service() -> EmailService:
     return _default_email_service
 
 
-def get_object_storage() -> ObjectStorageService:
-    """Return configured private object storage service (in-memory in local/test)."""
-    return _default_object_storage
+def get_object_storage(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ObjectStorageService:
+    """Return configured private object storage adapter."""
+    if settings.environment in ("staging", "production"):
+        if settings.object_storage_mode != "r2":
+            raise RuntimeError(
+                "Staging and production require R2-compatible storage; "
+                "local or in-memory storage fallback is forbidden."
+            )
+        raise RuntimeError("Cloudflare R2 storage adapter is not configured in this local build")
+
+    if settings.object_storage_mode == "memory":
+        return _default_memory_storage
+    if settings.object_storage_mode == "local":
+        root_dir = settings.object_storage_local_dir
+        cache_key = (root_dir, settings.environment)
+        instance = _local_storage_instances.get(cache_key)
+        if instance is None or instance.is_closed:
+            instance = LocalDiskObjectStorage(root_dir, environment=settings.environment)
+            _local_storage_instances[cache_key] = instance
+        return instance
+    raise RuntimeError("Cloudflare R2 storage adapter is not configured in this local build")
 
 
 def get_rate_limiter(
@@ -115,6 +141,15 @@ def get_document_service(
 ) -> DocumentService:
     """Construct DocumentService with injected DB session, settings, and storage."""
     return DocumentService(session=session, settings=settings, storage=storage)
+
+
+def get_template_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    storage: Annotated[ObjectStorageService, Depends(get_object_storage)],
+) -> TemplateService:
+    """Construct TemplateService with injected DB session, settings, and storage."""
+    return TemplateService(session=session, settings=settings, storage=storage)
 
 
 def get_internal_workflow_service(

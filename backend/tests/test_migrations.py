@@ -62,13 +62,14 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
     alembic_cfg.set_main_option("sqlalchemy.url", async_url)
 
     script_dir = ScriptDirectory.from_config(alembic_cfg)
-    assert script_dir.get_heads() == ["0006_m6_ai_engine"]
+    assert script_dir.get_heads() == ["0007_m8_templates_and_artifacts"]
 
     command.upgrade(alembic_cfg, "head")
 
     sync_engine = create_engine(sync_url)
     with sync_engine.connect() as conn:
-        tables = set(inspect(conn).get_table_names())
+        inspector = inspect(conn)
+        tables = set(inspector.get_table_names())
         assert {
             "alembic_version",
             "users",
@@ -91,7 +92,14 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
             "job_attempts",
             "workflow_callback_events",
             "usage_events",
+            "document_artifacts",
         }.issubset(tables)
+        job_cols = {col["name"] for col in inspector.get_columns("jobs")}
+        assert {
+            "target_document_version_id",
+            "target_template_version_id",
+            "expected_output_object_key",
+        }.issubset(job_cols)
     sync_engine.dispose()
 
     command.downgrade(alembic_cfg, "base")
@@ -142,7 +150,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
 
         command.upgrade(alembic_cfg, "head")
         assert asyncio.run(_fetch_alembic_versions(test_db_url)) == [
-            "0006_m6_ai_engine"
+            "0007_m8_templates_and_artifacts"
         ]
         pg_tables = asyncio.run(_fetch_pg_tables(test_db_url))
         assert {
@@ -167,6 +175,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
             "job_attempts",
             "workflow_callback_events",
             "usage_events",
+            "document_artifacts",
         }.issubset(pg_tables)
 
         command.downgrade(alembic_cfg, "base")
@@ -193,6 +202,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
             "job_attempts",
             "workflow_callback_events",
             "usage_events",
+            "document_artifacts",
         }.isdisjoint(pg_tables_after)
     finally:
         subprocess.run(

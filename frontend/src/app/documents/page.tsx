@@ -17,7 +17,9 @@ import {
   DocumentSummaryData,
   DocumentVersionData,
   evaluateClientReviewReadiness,
+  generateDocument,
   getDocument,
+  getDocumentDownloadUrl,
   listDocumentSources,
   listDocumentVersions,
   listWorkspaceDocuments,
@@ -26,6 +28,7 @@ import {
   ReviewFieldStatus,
   updateDocument,
 } from "@/lib/documents";
+import { listWorkspaceTemplates, TemplateSummaryItem } from "@/lib/templates";
 import {
   listWorkspaces,
   resolveActiveWorkspace,
@@ -169,9 +172,14 @@ export default function DocumentsPage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceItem | null>(null);
   const [documents, setDocuments] = useState<DocumentSummaryData[]>([]);
+  const [workspaceTemplates, setWorkspaceTemplates] = useState<TemplateSummaryItem[]>([]);
+  const [selectedTemplateVersionId, setSelectedTemplateVersionId] = useState<string>("");
   const [selectedDoc, setSelectedDoc] = useState<DocumentDetailData | null>(null);
   const [sources, setSources] = useState<DocumentSourceData[]>([]);
   const [versions, setVersions] = useState<DocumentVersionData[]>([]);
+  const [renderBusy, setRenderBusy] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [lastDownloadUrl, setLastDownloadUrl] = useState<string | null>(null);
 
   const [editorTitle, setEditorTitle] = useState("");
   const [editorDraft, setEditorDraft] = useState<MeetingMinutesDraftContent | null>(null);
@@ -218,6 +226,63 @@ export default function DocumentsPage() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [isDirty]);
 
+  const isAsyncDocActive = Boolean(
+    accessToken.trim() &&
+      selectedDoc &&
+      !isDirty &&
+      !saving &&
+      !renderBusy &&
+      (selectedDoc.status === "processing" ||
+        selectedDoc.status === "rendering" ||
+        selectedDoc.jobs.some(
+          (job) => job.status === "queued" || job.status === "running",
+        )),
+  );
+
+  useEffect(() => {
+    if (!isAsyncDocActive || !selectedDoc) {
+      return;
+    }
+    const token = accessToken.trim();
+    const docId = selectedDoc.id;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void Promise.all([
+        getDocument(token, docId),
+        listDocumentSources(token, docId),
+        listDocumentVersions(token, docId),
+      ])
+        .then(([detail, srcRes, verRes]) => {
+          if (cancelled) {
+            return;
+          }
+          setSelectedDoc(detail);
+          setSources(srcRes.items);
+          setVersions(verRes.items);
+          setDocuments((prev) =>
+            prev.map((item) =>
+              item.id === detail.id
+                ? {
+                    ...item,
+                    title: detail.title,
+                    status: detail.status,
+                    current_version_id: detail.current_version_id,
+                    selected_template_version_id: detail.selected_template_version_id,
+                    approved_version_id: detail.approved_version_id,
+                    updated_at: detail.updated_at,
+                  }
+                : item,
+            ),
+          );
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isAsyncDocActive, accessToken, selectedDoc]);
+
   function applyDocumentState(
     detail: DocumentDetailData,
     srcItems: DocumentSourceData[],
@@ -236,6 +301,8 @@ export default function DocumentsPage() {
     setLoadedHistoricalVersionNumber(null);
     setConfirmApproveOpen(false);
     setPendingSwitchDocId(null);
+    setSelectedTemplateVersionId(detail.selected_template_version_id ?? "");
+    setLastDownloadUrl(null);
   }
 
   async function loadDocumentBundle(token: string, documentId: string) {
@@ -245,6 +312,38 @@ export default function DocumentsPage() {
       listDocumentVersions(token, documentId),
     ]);
     applyDocumentState(detail, srcRes.items, verRes.items);
+    setDocuments((prev) =>
+      prev.map((item) =>
+        item.id === detail.id
+          ? {
+              ...item,
+              title: detail.title,
+              status: detail.status,
+              current_version_id: detail.current_version_id,
+              selected_template_version_id: detail.selected_template_version_id,
+              approved_version_id: detail.approved_version_id,
+              updated_at: detail.updated_at,
+            }
+          : item,
+      ),
+    );
+  }
+
+  async function handleRefreshRenderStatus() {
+    if (!accessToken.trim() || !selectedDoc) {
+      return;
+    }
+    setErrorMessage(null);
+    setRenderBusy(true);
+    try {
+      await loadDocumentBundle(accessToken.trim(), selectedDoc.id);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof ApiClientError ? error.message : "Gagal memuat ulang status dokumen.",
+      );
+    } finally {
+      setRenderBusy(false);
+    }
   }
 
   async function syncWorkspaceAndDocuments(
@@ -259,13 +358,18 @@ export default function DocumentsPage() {
     setActiveWorkspace(resolvedWs);
     if (!resolvedWs) {
       setDocuments([]);
+      setWorkspaceTemplates([]);
       setSelectedDoc(null);
       setEditorDraft(null);
       return;
     }
 
-    const docsRes = await listWorkspaceDocuments(token, resolvedWs.id, 1, 50);
+    const [docsRes, tplRes] = await Promise.all([
+      listWorkspaceDocuments(token, resolvedWs.id, 1, 50),
+      listWorkspaceTemplates(token, resolvedWs.id).catch(() => ({ items: [] })),
+    ]);
     setDocuments(docsRes.items);
+    setWorkspaceTemplates(tplRes.items);
     const queryDocId =
       preferredDocId ??
       (typeof window !== "undefined"
@@ -470,6 +574,109 @@ export default function DocumentsPage() {
     }
   }
 
+  async function handleApplyTemplateSelection() {
+    if (!accessToken.trim() || !selectedDoc || !selectedTemplateVersionId) {
+      return;
+    }
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setSaving(true);
+    try {
+      const updated = await updateDocument(accessToken.trim(), selectedDoc.id, {
+        selected_template_version_id: selectedTemplateVersionId,
+      });
+      const [srcRes, verRes] = await Promise.all([
+        listDocumentSources(accessToken.trim(), selectedDoc.id),
+        listDocumentVersions(accessToken.trim(), selectedDoc.id),
+      ]);
+      applyDocumentState(updated, srcRes.items, verRes.items);
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.id === updated.id
+            ? {
+                ...item,
+                status: updated.status,
+                selected_template_version_id: updated.selected_template_version_id,
+                approved_version_id: updated.approved_version_id,
+                updated_at: updated.updated_at,
+              }
+            : item,
+        ),
+      );
+      setStatusMessage(
+        updated.status === "approved"
+          ? "Templat dokumen diperbarui. Persetujuan konten tetap aktif; klik Generate DOCX untuk merender ulang."
+          : "Templat dokumen berhasil dipilih.",
+      );
+    } catch (error) {
+      setErrorMessage(
+        error instanceof ApiClientError ? error.message : "Gagal mengubah templat dokumen.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleGenerateDocx() {
+    if (!accessToken.trim() || !selectedDoc) {
+      return;
+    }
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setRenderBusy(true);
+    try {
+      const gen = await generateDocument(accessToken.trim(), selectedDoc.id);
+      await loadDocumentBundle(accessToken.trim(), selectedDoc.id);
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.id === selectedDoc.id ? { ...item, status: gen.document_status } : item,
+        ),
+      );
+      if (gen.document_status === "completed") {
+        setStatusMessage("Render DOCX selesai. Berkas siap diunduh tanpa biaya kredit AI tambahan.");
+      } else if (gen.document_status === "failed") {
+        setErrorMessage(gen.job.safe_error_message ?? "Rendering DOCX gagal.");
+      } else {
+        setStatusMessage("Permintaan render DOCX dikirim dan sedang diproses.");
+      }
+    } catch (error) {
+      setErrorMessage(
+        error instanceof ApiClientError ? error.message : "Gagal memulai render DOCX.",
+      );
+    } finally {
+      setRenderBusy(false);
+    }
+  }
+
+  async function handleDownloadDocx() {
+    if (!accessToken.trim() || !selectedDoc) {
+      return;
+    }
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setDownloadBusy(true);
+    try {
+      const dl = await getDocumentDownloadUrl(accessToken.trim(), selectedDoc.id);
+      setLastDownloadUrl(dl.download_url);
+      if (typeof document !== "undefined") {
+        const anchor = document.createElement("a");
+        anchor.href = dl.download_url;
+        anchor.download = dl.artifact.filename;
+        anchor.rel = "noopener noreferrer";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      }
+      setStatusMessage(`Tautan unduhan diterbitkan untuk ${dl.artifact.filename}.`);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof ApiClientError ? error.message : "Gagal mengambil tautan unduhan DOCX.",
+      );
+    } finally {
+      setDownloadBusy(false);
+    }
+  }
+
   function handleLoadHistoricalVersion(version: DocumentVersionData) {
     setEditorDraft(normalizeDraftForEditor(version.structured_content));
     setConflictResolutions({});
@@ -593,6 +800,37 @@ export default function DocumentsPage() {
   }
 
   const docBadge = selectedDoc ? DOC_STATUS_BADGES[selectedDoc.status] : null;
+  const selectableTemplates = workspaceTemplates.filter(
+    (tpl) => tpl.status !== "archived" && tpl.published_version !== null,
+  );
+  const hasSelectableSelectedTemplate = Boolean(
+    selectedTemplateVersionId &&
+      selectableTemplates.some((tpl) => tpl.published_version?.id === selectedTemplateVersionId),
+  );
+  const historicalSelectedTemplate = selectedTemplateVersionId
+    ? workspaceTemplates.find(
+        (tpl) =>
+          tpl.published_version?.id === selectedTemplateVersionId ||
+          tpl.latest_version?.id === selectedTemplateVersionId,
+      )
+    : undefined;
+  const hasIntactApproval = Boolean(
+    selectedDoc &&
+      selectedDoc.approved_version_id &&
+      selectedDoc.approved_version_id === selectedDoc.current_version_id &&
+      selectedDoc.current_version?.approval_status === "approved",
+  );
+  const canGenerateDocx = Boolean(
+    canEditAndApprove &&
+      selectedDoc &&
+      hasIntactApproval &&
+      !isDirty &&
+      !isDocumentLocked &&
+      !saving &&
+      !renderBusy,
+  );
+  const eligibleArtifact = selectedDoc?.latest_artifact ?? null;
+  const latestRenderJob = selectedDoc?.jobs.find((job) => job.job_type === "docx_render") ?? null;
 
   return (
     <main className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-8 sm:px-6">
@@ -612,6 +850,12 @@ export default function DocumentsPage() {
               className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               Kelola Workspace
+            </Link>
+            <Link
+              href="/templates"
+              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Kelola Templat
             </Link>
             <Link
               href="/"
@@ -836,6 +1080,138 @@ export default function DocumentsPage() {
                 ) : null}
               </div>
             </div>
+
+            {selectedDoc ? (
+              <div
+                data-testid="docx-export-panel"
+                className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-4 text-sm"
+              >
+                <div className="flex flex-wrap items-end justify-between gap-4">
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
+                      Templat DOCX Terpilih
+                      <select
+                        aria-label="Pilih templat DOCX dokumen"
+                        disabled={readOnly || saving || selectableTemplates.length === 0}
+                        value={selectedTemplateVersionId}
+                        onChange={(event) => setSelectedTemplateVersionId(event.target.value)}
+                        className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 disabled:bg-slate-100"
+                      >
+                        <option value="">-- Bawaan Otomatis (Notulen Rapat Resmi v1) --</option>
+                        {selectableTemplates.map((tpl) => {
+                          const ver = tpl.published_version;
+                          if (!ver) return null;
+                          return (
+                            <option key={ver.id} value={ver.id}>
+                              {tpl.name} (v{ver.version_number}
+                              {tpl.is_builtin ? " · Bawaan" : ""})
+                            </option>
+                          );
+                        })}
+                        {selectedTemplateVersionId && !hasSelectableSelectedTemplate && (
+                          <option value={selectedTemplateVersionId}>
+                            {historicalSelectedTemplate
+                              ? `${historicalSelectedTemplate.name} (Historis/Diarsipkan)`
+                              : `Templat Terpilih (${selectedTemplateVersionId.slice(0, 8)}… · Historis/Diarsipkan)`}
+                          </option>
+                        )}
+                      </select>
+                    </label>
+                    {canEditAndApprove && (
+                      <button
+                        type="button"
+                        disabled={
+                          readOnly ||
+                          saving ||
+                          !selectedTemplateVersionId ||
+                          selectedTemplateVersionId === (selectedDoc.selected_template_version_id ?? "")
+                        }
+                        onClick={() => void handleApplyTemplateSelection()}
+                        className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        Terapkan Templat
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!canGenerateDocx}
+                      onClick={() => void handleGenerateDocx()}
+                      className="rounded-md bg-indigo-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {renderBusy ? "Merender..." : "Generate DOCX"}
+                    </button>
+                    {(selectedDoc.status === "rendering" ||
+                      selectedDoc.status === "processing" ||
+                      latestRenderJob?.status === "queued" ||
+                      latestRenderJob?.status === "running") && (
+                      <button
+                        type="button"
+                        disabled={renderBusy}
+                        onClick={() => void handleRefreshRenderStatus()}
+                        className="rounded-md border border-indigo-300 bg-white px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-50 disabled:opacity-50"
+                      >
+                        Muat Ulang Status
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={eligibleArtifact === null || downloadBusy}
+                      onClick={() => void handleDownloadDocx()}
+                      className="rounded-md bg-slate-900 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {downloadBusy ? "Menyiapkan..." : "Unduh DOCX"}
+                    </button>
+                  </div>
+                </div>
+
+                {selectedDoc.status === "completed" &&
+                  selectedTemplateVersionId &&
+                  selectedTemplateVersionId !== (selectedDoc.selected_template_version_id ?? "") && (
+                    <p className="mt-2 text-xs text-amber-800">
+                      Mengubah templat akan mempertahankan persetujuan konten namun menonaktifkan
+                      unduhan lama hingga Generate DOCX dijalankan ulang.
+                    </p>
+                  )}
+
+                {eligibleArtifact ? (
+                  <p className="mt-2 text-xs text-emerald-800">
+                    Artefak siap diunduh: <strong>{eligibleArtifact.filename}</strong> (
+                    {Math.max(1, Math.round(eligibleArtifact.size_bytes / 1024))} KB · SHA-256{" "}
+                    <code className="font-mono">{eligibleArtifact.content_hash.slice(0, 12)}</code>)
+                  </p>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-600">
+                    {!hasIntactApproval
+                      ? "Setujui versi dokumen terlebih dahulu sebelum menjalankan Generate DOCX."
+                      : "Belum ada artefak DOCX yang cocok dengan versi disetujui & templat saat ini."}
+                  </p>
+                )}
+
+                {latestRenderJob && (
+                  <p className="mt-1 text-xs text-slate-600">
+                    Status render terakhir: <strong>{latestRenderJob.status}</strong>
+                    {latestRenderJob.status === "failed" && latestRenderJob.safe_error_message
+                      ? ` — ${latestRenderJob.safe_error_message} (coba ulang tanpa biaya kredit AI tambahan)`
+                      : ""}
+                  </p>
+                )}
+
+                {lastDownloadUrl && (
+                  <p className="mt-1 text-xs">
+                    <a
+                      href={lastDownloadUrl}
+                      rel="noopener noreferrer"
+                      className="font-medium text-indigo-700 underline"
+                    >
+                      Klik di sini jika unduhan otomatis tidak dimulai
+                    </a>
+                  </p>
+                )}
+              </div>
+            ) : null}
 
             {confirmApproveOpen && persistedVersion ? (
               <div
