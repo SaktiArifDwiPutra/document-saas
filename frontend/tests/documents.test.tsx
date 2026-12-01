@@ -536,15 +536,21 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      if (url.endsWith("/auth/me")) {
+      if (url.endsWith("/auth/refresh")) {
         return Promise.resolve(
           jsonOk({
-            id: "user-1",
-            email: "u1@example.com",
-            display_name: "Sakti",
-            email_verified: true,
-            status: "active",
-            created_at: "2026-11-18T00:00:00Z",
+            access_token: "tok-1",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-1",
+            user: {
+              id: "user-1",
+              email: "u1@example.com",
+              display_name: "Sakti",
+              email_verified: true,
+              status: "active",
+              created_at: "2026-11-18T00:00:00Z",
+            },
           }),
         );
       }
@@ -592,10 +598,6 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<DocumentsPage />);
-    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
-      target: { value: "tok-1" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
 
     await waitFor(() => {
       expect(screen.getByText(/Perhatian Peninjau:/i)).toBeInTheDocument();
@@ -688,15 +690,21 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
 
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/auth/me")) {
+      if (url.endsWith("/auth/refresh")) {
         return Promise.resolve(
           jsonOk({
-            id: "user-editor",
-            email: "ed@example.com",
-            display_name: "Editor",
-            email_verified: true,
-            status: "active",
-            created_at: "2026-11-18T00:00:00Z",
+            access_token: "tok-ed",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-ed",
+            user: {
+              id: "user-editor",
+              email: "ed@example.com",
+              display_name: "Editor",
+              email_verified: true,
+              status: "active",
+              created_at: "2026-11-18T00:00:00Z",
+            },
           }),
         );
       }
@@ -738,10 +746,6 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<DocumentsPage />);
-    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
-      target: { value: "tok-ed" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("readonly-banner")).toBeInTheDocument();
@@ -817,15 +821,21 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
 
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/auth/me")) {
+      if (url.endsWith("/auth/refresh")) {
         return Promise.resolve(
           jsonOk({
-            id: "u-m8",
-            email: "m8@example.com",
-            display_name: "M8 User",
-            email_verified: true,
-            status: "active",
-            created_at: "2026-11-19T00:00:00Z",
+            access_token: "tok-m8",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-m8",
+            user: {
+              id: "u-m8",
+              email: "m8@example.com",
+              display_name: "M8 User",
+              email_verified: true,
+              status: "active",
+              created_at: "2026-11-19T00:00:00Z",
+            },
           }),
         );
       }
@@ -981,10 +991,6 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<DocumentsPage />);
-    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
-      target: { value: "tok-m8" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("docx-export-panel")).toBeInTheDocument();
@@ -1112,15 +1118,21 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
 
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/auth/me")) {
+      if (url.endsWith("/auth/refresh")) {
         return Promise.resolve(
           jsonOk({
-            id: "user-poll",
-            email: "poll@example.com",
-            display_name: "Poll User",
-            email_verified: true,
-            status: "active",
-            created_at: "2026-11-23T09:00:00Z",
+            access_token: "tok-poll",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-poll",
+            user: {
+              id: "user-poll",
+              email: "poll@example.com",
+              display_name: "Poll User",
+              email_verified: true,
+              status: "active",
+              created_at: "2026-11-23T09:00:00Z",
+            },
           }),
         );
       }
@@ -1234,10 +1246,6 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<DocumentsPage />);
-    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
-      target: { value: "tok-poll" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("docx-export-panel")).toBeInTheDocument();
@@ -1300,8 +1308,23 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     let retried = false;
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/auth/me")) {
-        return Promise.resolve(jsonOk({ id: "usr-1", email: "m9@example.com" }));
+      if (url.endsWith("/auth/refresh")) {
+        return Promise.resolve(
+          jsonOk({
+            access_token: "tok-m9",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-m9",
+            user: {
+              id: "usr-1",
+              email: "m9@example.com",
+              display_name: "M9 User",
+              email_verified: true,
+              status: "active",
+              created_at: "2026-11-23T09:00:00Z",
+            },
+          }),
+        );
       }
       if (url.includes("/workspaces?") || url.endsWith("/workspaces")) {
         return Promise.resolve(
@@ -1383,10 +1406,6 @@ describe("Frontend M5 documents, sources, and jobs client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<DocumentsPage />);
-    fireEvent.change(screen.getByLabelText("Token Akses Bearer"), {
-      target: { value: "tok-m9" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Muat Dokumen" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("processing-job-reliability-panel")).toBeInTheDocument();

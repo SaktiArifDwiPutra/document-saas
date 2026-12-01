@@ -206,3 +206,118 @@ export async function acceptWorkspaceInvitation(
   return parseApiResponse<WorkspaceItem>(res);
 }
 
+export async function updateWorkspace(
+  accessToken: string,
+  workspaceId: string,
+  name: string,
+): Promise<WorkspaceItem> {
+  const res = await fetch(`${getApiBaseUrl()}/workspaces/${workspaceId}`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ name }),
+  });
+  return parseApiResponse<WorkspaceItem>(res);
+}
+
+export async function deleteWorkspace(
+  accessToken: string,
+  workspaceId: string,
+): Promise<{ message: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/workspaces/${workspaceId}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  return parseApiResponse<{ message: string }>(res);
+}
+
+export async function transferWorkspaceOwnership(
+  accessToken: string,
+  workspaceId: string,
+  newOwnerUserId: string,
+): Promise<WorkspaceItem> {
+  const res = await fetch(`${getApiBaseUrl()}/workspaces/${workspaceId}/transfer-ownership`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ new_owner_user_id: newOwnerUserId }),
+  });
+  return parseApiResponse<WorkspaceItem>(res);
+}
+
+export async function listWorkspaceInvitations(
+  accessToken: string,
+  workspaceId: string,
+  page = 1,
+  pageSize = 20,
+): Promise<InvitationListData> {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  const res = await fetch(
+    `${getApiBaseUrl()}/workspaces/${workspaceId}/invitations?${params.toString()}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  );
+  return parseApiResponse<InvitationListData>(res);
+}
+
+export async function cancelWorkspaceInvitation(
+  accessToken: string,
+  workspaceId: string,
+  invitationId: string,
+): Promise<{ message: string }> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/workspaces/${workspaceId}/invitations/${invitationId}`,
+    {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  );
+  return parseApiResponse<{ message: string }>(res);
+}
+
+export async function updateWorkspaceMemberRole(
+  accessToken: string,
+  workspaceId: string,
+  userId: string,
+  role: AssignableMemberRole,
+): Promise<WorkspaceMemberItem> {
+  const res = await fetch(`${getApiBaseUrl()}/workspaces/${workspaceId}/members/${userId}`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ role }),
+  });
+  return parseApiResponse<WorkspaceMemberItem>(res);
+}
+
+export async function removeWorkspaceMember(
+  accessToken: string,
+  workspaceId: string,
+  userId: string,
+): Promise<{ message: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/workspaces/${workspaceId}/members/${userId}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  return parseApiResponse<{ message: string }>(res);
+}
+

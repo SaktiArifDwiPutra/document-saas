@@ -1,9 +1,10 @@
 "use client";
 
-import Link from "next/link";
-import { FormEvent, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState } from "react";
 
-import { ApiClientError, refreshSession } from "@/lib/auth";
+import { AppShell } from "@/components/AppShell";
+import { ApiClientError } from "@/lib/auth";
+import { useAppSession } from "@/lib/session-context";
 import {
   archiveTemplate,
   createTemplateUploadIntent,
@@ -26,12 +27,6 @@ import {
   uploadTemplateBinary,
   validateTemplate,
 } from "@/lib/templates";
-import {
-  listWorkspaces,
-  resolveActiveWorkspace,
-  setStoredActiveWorkspaceId,
-  WorkspaceItem,
-} from "@/lib/workspaces";
 
 function extractPlaceholderList(
   schema: PlaceholderSchemaData | Record<string, unknown>,
@@ -47,11 +42,11 @@ function extractPlaceholderList(
 }
 
 export default function TemplatesPage() {
-  const [accessToken, setAccessToken] = useState("");
-  const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
-  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceItem | null>(null);
+  const { status, accessToken, activeWorkspace } = useAppSession();
+  const token = accessToken ?? "";
 
   const [templates, setTemplates] = useState<TemplateSummaryItem[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateDetailData | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string>("");
   const [placeholdersData, setPlaceholdersData] = useState<TemplatePlaceholdersData | null>(null);
@@ -74,115 +69,91 @@ export default function TemplatesPage() {
       activeWorkspace.my_role === "admin" ||
       activeWorkspace.my_role === "editor");
 
-  async function loadTemplateDetail(token: string, templateId: string, preferredVersionId?: string) {
-    const detail = await getTemplate(token, templateId);
-    setSelectedTemplate(detail);
-    const chosenVer =
-      (preferredVersionId
-        ? detail.versions.find((ver) => ver.id === preferredVersionId)
-        : undefined) ??
-      detail.published_version ??
-      detail.latest_version ??
-      detail.versions[0] ??
-      null;
+  const loadTemplateDetail = useCallback(
+    async (authToken: string, templateId: string, preferredVersionId?: string) => {
+      const detail = await getTemplate(authToken, templateId);
+      setSelectedTemplate(detail);
+      const chosenVer =
+        (preferredVersionId
+          ? detail.versions.find((ver) => ver.id === preferredVersionId)
+          : undefined) ??
+        detail.published_version ??
+        detail.latest_version ??
+        detail.versions[0] ??
+        null;
 
-    if (chosenVer) {
-      setSelectedVersionId(chosenVer.id);
-      const ph = await getTemplatePlaceholders(token, templateId, chosenVer.id);
-      setPlaceholdersData(ph);
-      setMappingDraft({ ...ph.mapping });
-    } else {
-      setSelectedVersionId("");
-      setPlaceholdersData(null);
-      setMappingDraft({});
-    }
-    setValidationResult(null);
-    setPreviewResult(null);
-  }
-
-  async function loadTemplatesForWorkspace(
-    token: string,
-    workspaceId: string,
-    preferredTemplateId?: string,
-  ) {
-    const data = await listWorkspaceTemplates(token, workspaceId);
-    setTemplates(data.items);
-    const nextTemplate =
-      (preferredTemplateId
-        ? data.items.find((item) => item.id === preferredTemplateId)
-        : undefined) ??
-      data.items[0] ??
-      null;
-    if (nextTemplate) {
-      await loadTemplateDetail(token, nextTemplate.id);
-    } else {
-      setSelectedTemplate(null);
-      setSelectedVersionId("");
-      setPlaceholdersData(null);
-      setMappingDraft({});
+      if (chosenVer) {
+        setSelectedVersionId(chosenVer.id);
+        const ph = await getTemplatePlaceholders(authToken, templateId, chosenVer.id);
+        setPlaceholdersData(ph);
+        setMappingDraft({ ...ph.mapping });
+      } else {
+        setSelectedVersionId("");
+        setPlaceholdersData(null);
+        setMappingDraft({});
+      }
       setValidationResult(null);
       setPreviewResult(null);
-    }
-  }
+    },
+    [],
+  );
 
-  async function handleLoadSession() {
-    setErrorMessage(null);
-    setStatusMessage(null);
-    setLoading(true);
-    try {
-      const session = await refreshSession();
-      const token = session.access_token;
-      setAccessToken(token);
-      const wsList = await listWorkspaces(token);
-      setWorkspaces(wsList.items);
-      const resolved = resolveActiveWorkspace(wsList.items);
-      setActiveWorkspace(resolved);
-      if (resolved) {
-        await loadTemplatesForWorkspace(token, resolved.id);
+  const loadTemplatesForWorkspace = useCallback(
+    async (authToken: string, workspaceId: string, preferredTemplateId?: string) => {
+      const data = await listWorkspaceTemplates(authToken, workspaceId);
+      setTemplates(data.items);
+      const nextTemplate =
+        (preferredTemplateId
+          ? data.items.find((item) => item.id === preferredTemplateId)
+          : undefined) ??
+        data.items[0] ??
+        null;
+      if (nextTemplate) {
+        await loadTemplateDetail(authToken, nextTemplate.id);
+      } else {
+        setSelectedTemplate(null);
+        setSelectedVersionId("");
+        setPlaceholdersData(null);
+        setMappingDraft({});
+        setValidationResult(null);
+        setPreviewResult(null);
       }
-      setStatusMessage("Daftar templat berhasil dimuat dari sesi aktif.");
-    } catch (error) {
-      setErrorMessage(
-        error instanceof ApiClientError ? error.message : "Gagal memuat sesi atau daftar templat.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
+    },
+    [loadTemplateDetail],
+  );
 
-  async function handleWorkspaceChange(workspaceId: string) {
-    if (!accessToken.trim()) {
-      setErrorMessage("Muat sesi atau masukkan token akses terlebih dahulu.");
+  useEffect(() => {
+    if (status !== "authenticated" || !token || !activeWorkspace) {
       return;
     }
-    setErrorMessage(null);
-    setStatusMessage(null);
+    let cancelled = false;
     setLoading(true);
-    try {
-      setStoredActiveWorkspaceId(workspaceId);
-      const wsList = await listWorkspaces(accessToken.trim());
-      setWorkspaces(wsList.items);
-      const resolved = resolveActiveWorkspace(wsList.items, workspaceId);
-      setActiveWorkspace(resolved);
-      if (resolved) {
-        await loadTemplatesForWorkspace(accessToken.trim(), resolved.id);
-      }
-    } catch (error) {
-      setErrorMessage(
-        error instanceof ApiClientError ? error.message : "Gagal mengganti workspace aktif.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
+    setErrorMessage(null);
+    void loadTemplatesForWorkspace(token, activeWorkspace.id)
+      .catch((error) => {
+        if (!cancelled) {
+          setErrorMessage(
+            error instanceof ApiClientError ? error.message : "Gagal memuat daftar templat.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [status, token, activeWorkspace, loadTemplatesForWorkspace]);
 
   async function handleSelectTemplate(templateId: string) {
-    if (!accessToken.trim()) return;
+    if (!token) return;
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      await loadTemplateDetail(accessToken.trim(), templateId);
+      await loadTemplateDetail(token, templateId);
     } catch (error) {
       setErrorMessage(
         error instanceof ApiClientError ? error.message : "Gagal memuat detail templat.",
@@ -193,12 +164,12 @@ export default function TemplatesPage() {
   }
 
   async function handleSelectVersion(versionId: string) {
-    if (!accessToken.trim() || !selectedTemplate) return;
+    if (!token || !selectedTemplate) return;
     setSelectedVersionId(versionId);
     setErrorMessage(null);
     setLoading(true);
     try {
-      const ph = await getTemplatePlaceholders(accessToken.trim(), selectedTemplate.id, versionId);
+      const ph = await getTemplatePlaceholders(token, selectedTemplate.id, versionId);
       setPlaceholdersData(ph);
       setMappingDraft({ ...ph.mapping });
       setValidationResult(null);
@@ -214,20 +185,20 @@ export default function TemplatesPage() {
 
   async function handleCreateTemplate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!accessToken.trim() || !activeWorkspace || !newTemplateName.trim()) {
+    if (!token || !activeWorkspace || !newTemplateName.trim()) {
       return;
     }
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      const created = await createWorkspaceTemplate(accessToken.trim(), activeWorkspace.id, {
+      const created = await createWorkspaceTemplate(token, activeWorkspace.id, {
         name: newTemplateName.trim(),
         description: newTemplateDesc.trim() || null,
       });
       setNewTemplateName("");
       setNewTemplateDesc("");
-      await loadTemplatesForWorkspace(accessToken.trim(), activeWorkspace.id, created.id);
+      await loadTemplatesForWorkspace(token, activeWorkspace.id, created.id);
       setStatusMessage(`Templat "${created.name}" dibuat. Unggah file DOCX untuk menambahkan v1.`);
     } catch (error) {
       setErrorMessage(
@@ -240,31 +211,31 @@ export default function TemplatesPage() {
 
   async function handleUploadAndValidateVersion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!accessToken.trim() || !activeWorkspace || !selectedTemplate || !selectedFile) {
+    if (!token || !activeWorkspace || !selectedTemplate || !selectedFile) {
       return;
     }
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      const intent = await createTemplateUploadIntent(accessToken.trim(), {
+      const intent = await createTemplateUploadIntent(token, {
         workspace_id: activeWorkspace.id,
         filename: selectedFile.name,
         content_type: selectedFile.type || DOCX_MIME_TYPE,
         size_bytes: selectedFile.size,
       });
       await uploadTemplateBinary(intent.upload_url, selectedFile, intent.required_headers);
-      const val = await validateTemplate(accessToken.trim(), selectedTemplate.id, {
+      const val = await validateTemplate(token, selectedTemplate.id, {
         storage_object_key: intent.object_key,
       });
       setValidationResult(val);
-      const version = await createTemplateVersion(accessToken.trim(), selectedTemplate.id, {
+      const version = await createTemplateVersion(token, selectedTemplate.id, {
         storage_object_key: intent.object_key,
         publish: publishOnUpload,
       });
       setSelectedFile(null);
-      await loadTemplatesForWorkspace(accessToken.trim(), activeWorkspace.id, selectedTemplate.id);
-      await loadTemplateDetail(accessToken.trim(), selectedTemplate.id, version.id);
+      await loadTemplatesForWorkspace(token, activeWorkspace.id, selectedTemplate.id);
+      await loadTemplateDetail(token, selectedTemplate.id, version.id);
       setValidationResult(val);
       setStatusMessage(
         `Versi v${version.version_number} berhasil divalidasi${version.published_at ? " & dipublikasikan" : " sebagai draf"}.`,
@@ -279,20 +250,20 @@ export default function TemplatesPage() {
   }
 
   async function handleSaveMapping(publish: boolean) {
-    if (!accessToken.trim() || !activeWorkspace || !selectedTemplate || !selectedVersionId) {
+    if (!token || !activeWorkspace || !selectedTemplate || !selectedVersionId) {
       return;
     }
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      const updated = await updateTemplateMapping(accessToken.trim(), selectedTemplate.id, {
+      const updated = await updateTemplateMapping(token, selectedTemplate.id, {
         template_version_id: selectedVersionId,
         mapping: mappingDraft,
         publish,
       });
-      await loadTemplatesForWorkspace(accessToken.trim(), activeWorkspace.id, selectedTemplate.id);
-      await loadTemplateDetail(accessToken.trim(), selectedTemplate.id, updated.id);
+      await loadTemplatesForWorkspace(token, activeWorkspace.id, selectedTemplate.id);
+      await loadTemplateDetail(token, selectedTemplate.id, updated.id);
       setStatusMessage(
         publish
           ? `Pemetaan disimpan dan versi v${updated.version_number} resmi dipublikasikan.`
@@ -308,12 +279,12 @@ export default function TemplatesPage() {
   }
 
   async function handleRunValidateVersion() {
-    if (!accessToken.trim() || !selectedTemplate || !selectedVersionId) return;
+    if (!token || !selectedTemplate || !selectedVersionId) return;
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      const res = await validateTemplate(accessToken.trim(), selectedTemplate.id, {
+      const res = await validateTemplate(token, selectedTemplate.id, {
         template_version_id: selectedVersionId,
       });
       setValidationResult(res);
@@ -328,12 +299,12 @@ export default function TemplatesPage() {
   }
 
   async function handleRunPreview() {
-    if (!accessToken.trim() || !selectedTemplate || !selectedVersionId) return;
+    if (!token || !selectedTemplate || !selectedVersionId) return;
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      const res = await previewTemplate(accessToken.trim(), selectedTemplate.id, {
+      const res = await previewTemplate(token, selectedTemplate.id, {
         template_version_id: selectedVersionId,
         mapping_override: canManageTemplates && !selectedVersion?.published_at ? mappingDraft : null,
       });
@@ -349,13 +320,13 @@ export default function TemplatesPage() {
   }
 
   async function handleArchiveSelectedTemplate() {
-    if (!accessToken.trim() || !activeWorkspace || !selectedTemplate) return;
+    if (!token || !activeWorkspace || !selectedTemplate) return;
     setErrorMessage(null);
     setStatusMessage(null);
     setLoading(true);
     try {
-      await archiveTemplate(accessToken.trim(), selectedTemplate.id);
-      await loadTemplatesForWorkspace(accessToken.trim(), activeWorkspace.id);
+      await archiveTemplate(token, selectedTemplate.id);
+      await loadTemplatesForWorkspace(token, activeWorkspace.id);
       setStatusMessage(`Templat "${selectedTemplate.name}" berhasil diarsipkan.`);
     } catch (error) {
       setErrorMessage(
@@ -379,101 +350,64 @@ export default function TemplatesPage() {
     selectedVersion !== null &&
     selectedVersion.published_at === null &&
     selectedVersion.archived_at === null;
+  const filteredTemplates = templates.filter((tpl) =>
+    tpl.name.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+  );
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-6 px-6 py-10">
-      <section className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Milestone M8 — Pengelola Templat DOCX
-            </p>
-            <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-900">
-              Templat Notulen Rapat &amp; Pemetaan Placeholder
-            </h1>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Link
-              href="/documents"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Tinjau Dokumen
-            </Link>
-            <Link
-              href="/workspaces"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Kelola Workspace
-            </Link>
-            <Link
-              href="/"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Beranda
-            </Link>
-          </div>
-        </div>
+    <AppShell
+      title="Templat Notulen"
+      description="Kelola templat DOCX bawaan dan organisasi beserta pemetaan placeholder dan pratinjau."
+    >
+      {activeWorkspace && !canManageTemplates && (
+        <p className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+          {activeWorkspace.type === "personal"
+            ? "Workspace Pribadi hanya dapat menggunakan templat bawaan aplikasi (Notulen Rapat Resmi v1) dalam mode baca-saja."
+            : "Peran Member hanya memiliki akses baca dan pratinjau templat organisasi."}
+        </p>
+      )}
 
-        <div className="mt-4 flex flex-wrap items-end gap-3">
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void handleLoadSession()}
-            className="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-          >
-            {loading ? "Memuat..." : "Muat Sesi & Daftar Templat"}
-          </button>
-
-          {workspaces.length > 0 && (
-            <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
-              Workspace Aktif
-              <select
-                aria-label="Pilih workspace aktif"
-                value={activeWorkspace?.id ?? ""}
-                onChange={(event) => void handleWorkspaceChange(event.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-              >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name} ({ws.type === "personal" ? "Pribadi" : `Org · ${ws.my_role}`})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
-
-        {activeWorkspace && !canManageTemplates && (
-          <p className="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
-            {activeWorkspace.type === "personal"
-              ? "Workspace Pribadi hanya dapat menggunakan templat bawaan aplikasi (Notulen Rapat Resmi v1) dalam mode baca-saja."
-              : "Peran Member hanya memiliki akses baca dan pratinjau templat organisasi."}
-          </p>
-        )}
-
-        {statusMessage && (
-          <p className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
-            {statusMessage}
-          </p>
-        )}
-        {errorMessage && (
-          <p className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-            {errorMessage}
-          </p>
-        )}
-      </section>
+      {statusMessage && (
+        <p
+          role="status"
+          className="mb-6 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
+        >
+          {statusMessage}
+        </p>
+      )}
+      {errorMessage && (
+        <p
+          role="alert"
+          className="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+        >
+          {errorMessage}
+        </p>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <aside className="flex flex-col gap-6">
-          <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-            <h2 className="text-base font-semibold text-slate-900">Daftar Templat Workspace</h2>
-            {templates.length === 0 ? (
+          <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900">Daftar Templat Workspace</h2>
+              <span className="text-xs text-slate-500">{filteredTemplates.length}</span>
+            </div>
+            <input
+              type="search"
+              aria-label="Cari templat"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Cari nama templat..."
+              className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+            />
+            {loading && templates.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">Memuat daftar templat...</p>
+            ) : filteredTemplates.length === 0 ? (
               <p className="mt-3 text-sm text-slate-500">
-                Klik &ldquo;Muat Sesi &amp; Daftar Templat&rdquo; untuk menampilkan templat.
+                Belum ada templat yang cocok di workspace ini.
               </p>
             ) : (
               <ul className="mt-3 flex flex-col gap-2">
-                {templates.map((tpl) => {
+                {filteredTemplates.map((tpl) => {
                   const active = selectedTemplate?.id === tpl.id;
                   return (
                     <li key={tpl.id}>
@@ -827,6 +761,6 @@ export default function TemplatesPage() {
           )}
         </section>
       </div>
-    </main>
+    </AppShell>
   );
 }

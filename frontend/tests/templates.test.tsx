@@ -187,7 +187,6 @@ describe("Frontend M8 Templates page", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TemplatesPage />);
-    fireEvent.click(screen.getByRole("button", { name: "Muat Sesi & Daftar Templat" }));
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Notulen Rapat Resmi v1" })).toBeInTheDocument();
@@ -382,7 +381,6 @@ describe("Frontend M8 Templates page", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const { container } = render(<TemplatesPage />);
-    fireEvent.click(screen.getByRole("button", { name: "Muat Sesi & Daftar Templat" }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Buat Templat Kustom" })).toBeInTheDocument();

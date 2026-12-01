@@ -1,17 +1,22 @@
 "use client";
 
-import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
+import { AppShell } from "@/components/AppShell";
 import {
   ConflictResolutionCard,
   ConflictResolutionMode,
 } from "@/components/ConflictResolutionCard";
+import {
+  CreateDocumentPanel,
+  DocumentSourcesPanel,
+} from "@/components/DocumentCreationAndSources";
 import { InspectorTab, ReviewInspectorPanel } from "@/components/ReviewInspectorPanel";
-import { ApiClientError, fetchCurrentUser, refreshSession } from "@/lib/auth";
+import { ApiClientError } from "@/lib/auth";
 import {
   approveDocument,
   computeDraftDirtySignature,
+  deleteDocument,
   DocumentDetailData,
   DocumentSourceData,
   DocumentSummaryData,
@@ -29,17 +34,15 @@ import {
   ReviewFieldStatus,
   updateDocument,
 } from "@/lib/documents";
+import { useAppSession } from "@/lib/session-context";
 import { listWorkspaceTemplates, TemplateSummaryItem } from "@/lib/templates";
-import {
-  listWorkspaces,
-  resolveActiveWorkspace,
-  setStoredActiveWorkspaceId,
-  WorkspaceItem,
-} from "@/lib/workspaces";
+import { WorkspaceItem } from "@/lib/workspaces";
 
 const DOC_STATUS_BADGES: Record<string, { label: string; className: string }> = {
   draft: { label: "Draf", className: "bg-slate-100 text-slate-700" },
+  queued: { label: "Antrean", className: "bg-amber-100 text-amber-800" },
   processing: { label: "Sedang Diproses AI", className: "bg-sky-100 text-sky-800" },
+  ready_for_review: { label: "Perlu Ditinjau", className: "bg-amber-100 text-amber-800" },
   review_required: { label: "Perlu Ditinjau", className: "bg-amber-100 text-amber-800" },
   approved: { label: "Telah Disetujui", className: "bg-emerald-100 text-emerald-800" },
   rendering: { label: "Merender DOCX", className: "bg-sky-100 text-sky-800" },
@@ -168,18 +171,24 @@ function FieldStatusPill({
 }
 
 export default function DocumentsPage() {
-  const [accessToken, setAccessToken] = useState("");
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
-  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceItem | null>(null);
+  const { status: sessionStatus, accessToken: sessionAccessToken, user, activeWorkspace } =
+    useAppSession();
+  const accessToken = sessionAccessToken ?? "";
+  const currentUserId = user?.id ?? null;
+
   const [documents, setDocuments] = useState<DocumentSummaryData[]>([]);
   const [workspaceTemplates, setWorkspaceTemplates] = useState<TemplateSummaryItem[]>([]);
   const [selectedTemplateVersionId, setSelectedTemplateVersionId] = useState<string>("");
   const [selectedDoc, setSelectedDoc] = useState<DocumentDetailData | null>(null);
   const [sources, setSources] = useState<DocumentSourceData[]>([]);
   const [versions, setVersions] = useState<DocumentVersionData[]>([]);
+  const [showCreatePanel, setShowCreatePanel] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [docPage, setDocPage] = useState(1);
   const [renderBusy, setRenderBusy] = useState(false);
   const [downloadBusy, setDownloadBusy] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [lastDownloadUrl, setLastDownloadUrl] = useState<string | null>(null);
 
   const [editorTitle, setEditorTitle] = useState("");
@@ -306,7 +315,7 @@ export default function DocumentsPage() {
     setLastDownloadUrl(null);
   }
 
-  async function loadDocumentBundle(token: string, documentId: string) {
+  const loadDocumentBundle = useCallback(async (token: string, documentId: string) => {
     const [detail, srcRes, verRes] = await Promise.all([
       getDocument(token, documentId),
       listDocumentSources(token, documentId),
@@ -328,7 +337,7 @@ export default function DocumentsPage() {
           : item,
       ),
     );
-  }
+  }, []);
 
   async function handleRefreshRenderStatus() {
     if (!accessToken.trim() || !selectedDoc) {
@@ -347,105 +356,94 @@ export default function DocumentsPage() {
     }
   }
 
-  async function syncWorkspaceAndDocuments(
-    token: string,
-    preferredWorkspaceId?: string,
-    preferredDocId?: string | null,
-  ) {
-    const [me, wsList] = await Promise.all([fetchCurrentUser(token), listWorkspaces(token)]);
-    setCurrentUserId(me.id);
-    setWorkspaces(wsList.items);
-    const resolvedWs = resolveActiveWorkspace(wsList.items, preferredWorkspaceId);
-    setActiveWorkspace(resolvedWs);
-    if (!resolvedWs) {
-      setDocuments([]);
-      setWorkspaceTemplates([]);
-      setSelectedDoc(null);
-      setEditorDraft(null);
+  const syncWorkspaceAndDocuments = useCallback(
+    async (token: string, workspace: WorkspaceItem | null, preferredDocId?: string | null) => {
+      if (!workspace) {
+        setDocuments([]);
+        setWorkspaceTemplates([]);
+        setSelectedDoc(null);
+        setEditorDraft(null);
+        return;
+      }
+
+      const [docsRes, tplRes] = await Promise.all([
+        listWorkspaceDocuments(token, workspace.id, 1, 100),
+        listWorkspaceTemplates(token, workspace.id).catch(() => ({ items: [] })),
+      ]);
+      setDocuments(docsRes.items);
+      setWorkspaceTemplates(tplRes.items);
+      const queryDocId =
+        preferredDocId ??
+        (typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("id")
+          : null);
+      const targetDocId =
+        queryDocId && docsRes.items.some((d) => d.id === queryDocId)
+          ? queryDocId
+          : docsRes.items[0]?.id ?? null;
+
+      if (targetDocId) {
+        await loadDocumentBundle(token, targetDocId);
+      } else {
+        setSelectedDoc(null);
+        setSources([]);
+        setVersions([]);
+        setEditorDraft(null);
+      }
+    },
+    [loadDocumentBundle],
+  );
+
+  useEffect(() => {
+    if (sessionStatus !== "authenticated" || !accessToken || !activeWorkspace) {
       return;
     }
+    let cancelled = false;
+    setLoading(true);
+    setErrorMessage(null);
+    setDocPage(1);
+    void syncWorkspaceAndDocuments(accessToken, activeWorkspace)
+      .catch((error) => {
+        if (!cancelled) {
+          setErrorMessage(
+            error instanceof ApiClientError ? error.message : "Gagal memuat dokumen workspace.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionStatus, accessToken, activeWorkspace, syncWorkspaceAndDocuments]);
 
-    const [docsRes, tplRes] = await Promise.all([
-      listWorkspaceDocuments(token, resolvedWs.id, 1, 50),
-      listWorkspaceTemplates(token, resolvedWs.id).catch(() => ({ items: [] })),
-    ]);
-    setDocuments(docsRes.items);
-    setWorkspaceTemplates(tplRes.items);
-    const queryDocId =
-      preferredDocId ??
-      (typeof window !== "undefined"
-        ? new URLSearchParams(window.location.search).get("id")
-        : null);
-    const targetDocId =
-      queryDocId && docsRes.items.some((d) => d.id === queryDocId)
-        ? queryDocId
-        : docsRes.items[0]?.id ?? null;
-
-    if (targetDocId) {
-      await loadDocumentBundle(token, targetDocId);
-    } else {
-      setSelectedDoc(null);
-      setSources([]);
-      setVersions([]);
-      setEditorDraft(null);
+  async function handleDocumentCreated(created: DocumentDetailData) {
+    setShowCreatePanel(false);
+    setStatusMessage(`Draf dokumen "${created.title}" berhasil dibuat. Tambahkan sumber lalu jalankan AI.`);
+    if (accessToken && activeWorkspace) {
+      await syncWorkspaceAndDocuments(accessToken, activeWorkspace, created.id);
     }
   }
 
-  async function handleLoadFromSession() {
+  async function handleDeleteSelectedDocument() {
+    if (!accessToken || !selectedDoc || !activeWorkspace) return;
+    setDeleteBusy(true);
     setErrorMessage(null);
     setStatusMessage(null);
-    setLoading(true);
     try {
-      const session = await refreshSession();
-      setAccessToken(session.access_token);
-      setCurrentUserId(session.user.id);
-      await syncWorkspaceAndDocuments(session.access_token);
-      setStatusMessage("Sesi dan daftar dokumen workspace berhasil dimuat.");
+      const deletedTitle = selectedDoc.title;
+      await deleteDocument(accessToken, selectedDoc.id);
+      await syncWorkspaceAndDocuments(accessToken, activeWorkspace);
+      setStatusMessage(`Dokumen "${deletedTitle}" berhasil diarsipkan/dihapus.`);
     } catch (error) {
       setErrorMessage(
-        error instanceof ApiClientError ? error.message : "Gagal memuat sesi pengguna.",
+        error instanceof ApiClientError ? error.message : "Gagal menghapus dokumen.",
       );
     } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleLoadWithToken() {
-    if (!accessToken.trim()) {
-      setErrorMessage("Masukkan token akses atau muat dari sesi terlebih dahulu.");
-      return;
-    }
-    setErrorMessage(null);
-    setStatusMessage(null);
-    setLoading(true);
-    try {
-      await syncWorkspaceAndDocuments(accessToken.trim());
-      setStatusMessage("Daftar dokumen workspace berhasil dimuat.");
-    } catch (error) {
-      setErrorMessage(
-        error instanceof ApiClientError ? error.message : "Gagal memuat dokumen workspace.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleSwitchWorkspace(workspaceId: string) {
-    if (!accessToken.trim()) {
-      return;
-    }
-    setErrorMessage(null);
-    setStatusMessage(null);
-    setLoading(true);
-    try {
-      setStoredActiveWorkspaceId(workspaceId);
-      await syncWorkspaceAndDocuments(accessToken.trim(), workspaceId);
-    } catch (error) {
-      setErrorMessage(
-        error instanceof ApiClientError ? error.message : "Gagal mengganti workspace aktif.",
-      );
-    } finally {
-      setLoading(false);
+      setDeleteBusy(false);
     }
   }
 
@@ -862,96 +860,45 @@ export default function DocumentsPage() {
       (job) => job.job_type === "ai_generation" || job.job_type === "normalize",
     ) ?? null;
 
+  const filteredDocuments = documents.filter((doc) => {
+    const matchesSearch = doc.title.toLowerCase().includes(searchQuery.trim().toLowerCase());
+    if (!matchesSearch) return false;
+    if (statusFilter === "all") return true;
+    if (statusFilter === "processing") {
+      return doc.status === "processing" || doc.status === "rendering";
+    }
+    if (statusFilter === "review") {
+      return doc.status === "review_required";
+    }
+    return doc.status === statusFilter;
+  });
+  const docPageSize = 8;
+  const docMaxPage = Math.max(1, Math.ceil(filteredDocuments.length / docPageSize));
+  const pagedDocuments = filteredDocuments.slice(
+    (docPage - 1) * docPageSize,
+    docPage * docPageSize,
+  );
+
   return (
-    <main className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-8 sm:px-6">
-      <header className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Milestone M7 — Tinjauan &amp; Persetujuan Dokumen
-            </p>
-            <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-900">
-              Tinjauan Notulen Rapat
-            </h1>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Link
-              href="/workspaces"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Kelola Workspace
-            </Link>
-            <Link
-              href="/templates"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Kelola Templat
-            </Link>
-            <Link
-              href="/"
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Beranda
-            </Link>
-          </div>
-        </div>
-
-        <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-slate-100 pt-4">
-          <div className="min-w-[220px] flex-1">
-            <label htmlFor="documents-access-token" className="block text-xs font-medium text-slate-700">
-              Token Akses Bearer
-            </label>
-            <input
-              id="documents-access-token"
-              type="password"
-              value={accessToken}
-              onChange={(event) => setAccessToken(event.target.value)}
-              placeholder="Muat dari sesi cookie atau tempel access_token"
-              className="mt-1 block w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
-            />
-          </div>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={handleLoadFromSession}
-            className="rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
-          >
-            Muat dari Sesi
-          </button>
-          <button
-            type="button"
-            disabled={loading || !accessToken.trim()}
-            onClick={handleLoadWithToken}
-            className="rounded-md border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-          >
-            Muat Dokumen
-          </button>
-
-          {workspaces.length > 0 ? (
-            <div className="min-w-[220px]">
-              <label htmlFor="active-workspace-select" className="block text-xs font-medium text-slate-700">
-                Workspace Aktif
-              </label>
-              <select
-                id="active-workspace-select"
-                value={activeWorkspace?.id ?? ""}
-                onChange={(event) => handleSwitchWorkspace(event.target.value)}
-                className="mt-1 block w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-sm text-slate-900"
-              >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name} ({ws.type === "personal" ? "Pribadi" : ws.my_role})
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : null}
-        </div>
-
+    <AppShell
+      title="Dokumen Notulen"
+      description="Buat draf notulen rapat, tambahkan sumber resmi, tinjau draf, setujui, dan unduh berkas DOCX."
+      actions={
+        <button
+          type="button"
+          disabled={!activeWorkspace || loading}
+          onClick={() => setShowCreatePanel((prev) => !prev)}
+          className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+        >
+          {showCreatePanel ? "Tutup Form Buat" : "+ Buat Dokumen Baru"}
+        </button>
+      }
+    >
+      <div className="flex flex-col gap-5">
         {errorMessage ? (
           <div
             role="alert"
-            className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
           >
             {errorMessage}
           </div>
@@ -960,55 +907,139 @@ export default function DocumentsPage() {
         {statusMessage ? (
           <div
             role="status"
-            className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+            className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
           >
             {statusMessage}
           </div>
         ) : null}
-      </header>
 
-      {documents.length > 0 ? (
-        <section className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900">
-              Dokumen Workspace ({documents.length})
-            </h2>
-            {activeWorkspace ? (
-              <span className="text-xs text-slate-500">
-                Peran Anda: <strong className="font-mono">{activeWorkspace.my_role}</strong>
-              </span>
-            ) : null}
+        {showCreatePanel && activeWorkspace ? (
+          <CreateDocumentPanel
+            accessToken={accessToken}
+            workspaceId={activeWorkspace.id}
+            templates={workspaceTemplates}
+            disabled={loading}
+            onCreated={handleDocumentCreated}
+            onCancel={() => setShowCreatePanel(false)}
+          />
+        ) : null}
+
+        <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Dokumen Workspace ({filteredDocuments.length})
+              </h2>
+              {activeWorkspace ? (
+                <span className="text-xs text-slate-500">
+                  Peran Anda: <strong className="font-mono">{activeWorkspace.my_role}</strong>
+                </span>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                aria-label="Cari dokumen"
+                value={searchQuery}
+                onChange={(event) => {
+                  setSearchQuery(event.target.value);
+                  setDocPage(1);
+                }}
+                placeholder="Cari judul dokumen..."
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+              />
+              <select
+                aria-label="Filter status dokumen"
+                value={statusFilter}
+                onChange={(event) => {
+                  setStatusFilter(event.target.value);
+                  setDocPage(1);
+                }}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900"
+              >
+                <option value="all">Semua Status</option>
+                <option value="draft">Draf</option>
+                <option value="processing">Dalam Proses</option>
+                <option value="review">Perlu Ditinjau</option>
+                <option value="approved">Disetujui</option>
+                <option value="completed">Selesai</option>
+                <option value="failed">Gagal</option>
+              </select>
+            </div>
           </div>
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {documents.map((doc) => {
-              const isSelected = selectedDoc?.id === doc.id;
-              const badge = DOC_STATUS_BADGES[doc.status] ?? {
-                label: doc.status,
-                className: "bg-slate-100 text-slate-700",
-              };
-              return (
-                <button
-                  key={doc.id}
-                  type="button"
-                  onClick={() => handleSelectDocument(doc.id)}
-                  className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-left text-xs ${
-                    isSelected
-                      ? "border-slate-900 bg-slate-900 text-white"
-                      : "border-slate-200 bg-white text-slate-800 hover:bg-slate-50"
-                  }`}
-                >
-                  <span className="font-medium">{doc.title}</span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                      isSelected ? "bg-white/20 text-white" : badge.className
+
+          {loading && documents.length === 0 ? (
+            <p className="mt-3 text-xs text-slate-500">Memuat daftar dokumen...</p>
+          ) : pagedDocuments.length === 0 ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-slate-200 px-4 py-3 text-xs text-slate-600">
+              <span>Belum ada dokumen yang sesuai pada workspace ini.</span>
+              <button
+                type="button"
+                onClick={() => setShowCreatePanel(true)}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+              >
+                Buat Dokumen Pertama
+              </button>
+            </div>
+          ) : (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {pagedDocuments.map((doc) => {
+                const isSelected = selectedDoc?.id === doc.id;
+                const badge = DOC_STATUS_BADGES[doc.status] ?? {
+                  label: doc.status,
+                  className: "bg-slate-100 text-slate-700",
+                };
+                return (
+                  <button
+                    key={doc.id}
+                    type="button"
+                    onClick={() => handleSelectDocument(doc.id)}
+                    className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-left text-xs ${
+                      isSelected
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-800 hover:bg-slate-50"
                     }`}
                   >
-                    {badge.label}
-                  </span>
+                    <span className="font-medium">{doc.title}</span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        isSelected ? "bg-white/20 text-white" : badge.className
+                      }`}
+                    >
+                      {badge.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {docMaxPage > 1 && (
+            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs text-slate-600">
+              <span>
+                Halaman {docPage} dari {docMaxPage}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={docPage <= 1}
+                  onClick={() => setDocPage((prev) => Math.max(1, prev - 1))}
+                  className="rounded border border-slate-300 px-2.5 py-1 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Sebelumnya
                 </button>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  disabled={docPage >= docMaxPage}
+                  onClick={() => setDocPage((prev) => prev + 1)}
+                  className="rounded border border-slate-300 px-2.5 py-1 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Berikutnya
+                </button>
+              </div>
+            </div>
+          )}
+
           {pendingSwitchDocId ? (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
               <span>
@@ -1034,7 +1065,6 @@ export default function DocumentsPage() {
             </div>
           ) : null}
         </section>
-      ) : null}
 
       {selectedDoc ? (
         <>
@@ -1106,6 +1136,16 @@ export default function DocumentsPage() {
                     >
                       Setujui Dokumen
                     </button>
+                    {(selectedDoc.status === "draft" || selectedDoc.status === "failed") && (
+                      <button
+                        type="button"
+                        disabled={deleteBusy || saving}
+                        onClick={() => void handleDeleteSelectedDocument()}
+                        className="rounded-md border border-rose-300 px-3 py-1.5 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      >
+                        {deleteBusy ? "Menghapus..." : "Hapus Dokumen"}
+                      </button>
+                    )}
                   </>
                 ) : null}
               </div>
@@ -1392,6 +1432,22 @@ export default function DocumentsPage() {
               ) : null}
             </div>
           </section>
+
+          {activeWorkspace &&
+          (selectedDoc.status === "draft" ||
+            selectedDoc.status === "failed" ||
+            selectedDoc.status === "processing") ? (
+            <DocumentSourcesPanel
+              accessToken={accessToken}
+              workspaceId={activeWorkspace.id}
+              document={selectedDoc}
+              sources={sources}
+              readOnly={readOnly}
+              onUpdated={() => loadDocumentBundle(accessToken, selectedDoc.id)}
+              onStatusMessage={(msg) => setStatusMessage(msg || null)}
+              onErrorMessage={(msg) => setErrorMessage(msg || null)}
+            />
+          ) : null}
 
           {editorDraft ? (
             <div className="grid gap-6 lg:grid-cols-12">
@@ -2065,10 +2121,11 @@ export default function DocumentsPage() {
           )}
         </>
       ) : (
-        <section className="rounded-lg border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 shadow-sm">
-          Muat sesi atau token akses untuk melihat dan meninjau dokumen di workspace Anda.
+        <section className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 shadow-sm">
+          Pilih atau buat dokumen notulen pada panel di atas untuk mulai menyusun dan meninjau.
         </section>
       )}
-    </main>
+      </div>
+    </AppShell>
   );
 }

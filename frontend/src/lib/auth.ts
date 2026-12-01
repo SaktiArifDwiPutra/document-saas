@@ -260,3 +260,33 @@ export async function fetchCurrentUser(accessToken: string): Promise<UserProfile
   return parseAuthResponse<UserProfile>(res);
 }
 
+export async function verifyEmail(token: string): Promise<UserProfile> {
+  const res = await fetch(`${getApiBaseUrl()}/auth/verify-email`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  return parseAuthResponse<UserProfile>(res);
+}
+
+export async function forgotPassword(email: string): Promise<{ message: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/auth/forgot-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  return parseAuthResponse<{ message: string }>(res);
+}
+
+export async function resetPassword(
+  token: string,
+  newPassword: string,
+): Promise<{ message: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/auth/reset-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+  return parseAuthResponse<{ message: string }>(res);
+}
+

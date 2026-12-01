@@ -1,33 +1,42 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
 
-import { ApiClientError, AuthTokenData, registerUser } from "@/lib/auth";
+import { ApiClientError, registerUser } from "@/lib/auth";
+import { useAppSession } from "@/lib/session-context";
 
 export default function RegisterPage() {
+  const router = useRouter();
+  const { adoptAuthSession } = useAppSession();
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [registeredSession, setRegisteredSession] = useState<AuthTokenData | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setErrorMessage(null);
     setSubmitting(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
 
     try {
-      const data = await registerUser({
+      const result = await registerUser({
         display_name: displayName,
         email,
         password,
       });
-      setRegisteredSession(data);
-    } catch (error) {
-      if (error instanceof ApiClientError) {
-        setErrorMessage(error.message);
+      await adoptAuthSession(result);
+      setStatusMessage(
+        `Akun ${result.user.email} berhasil dibuat bersama Personal Workspace bawaan.`,
+      );
+      router.push("/");
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setErrorMessage(err.message);
       } else {
         setErrorMessage("Tidak dapat terhubung ke server pendaftaran.");
       }
@@ -38,103 +47,93 @@ export default function RegisterPage() {
 
   return (
     <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 py-12">
-      <section
-        aria-labelledby="register-heading"
-        className="rounded-lg border border-slate-200 bg-white p-8 shadow-sm"
-      >
-        <h1 id="register-heading" className="text-2xl font-semibold tracking-tight text-slate-900">
-          Daftar Akun Baru
-        </h1>
-        <p className="mt-2 text-sm text-slate-600">
-          Buat akun untuk mulai menyusun dan meninjau dokumen formal.
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+        <h1 className="text-2xl font-semibold text-slate-950">Daftar Akun Baru</h1>
+        <p className="mt-1 text-sm text-slate-600">
+          Personal Workspace akan dibuat otomatis saat pendaftaran berhasil.
         </p>
 
-        {errorMessage ? (
-          <div
-            role="alert"
-            className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
-          >
-            {errorMessage}
-          </div>
-        ) : null}
-
-        {registeredSession ? (
-          <div
-            role="status"
-            className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
-          >
-            Akun {registeredSession.user.email} berhasil dibuat. Periksa email Anda untuk
-            verifikasi.
-          </div>
-        ) : null}
-
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label htmlFor="register-name" className="block text-sm font-medium text-slate-700">
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-4">
+          <div className="space-y-1">
+            <label htmlFor="displayName" className="block text-sm font-medium text-slate-700">
               Nama Tampilan
             </label>
             <input
-              id="register-name"
-              name="display_name"
+              id="displayName"
               type="text"
               required
-              autoComplete="name"
               value={displayName}
               onChange={(event) => setDisplayName(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              placeholder="Siti Rahmawati"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
             />
           </div>
 
-          <div>
-            <label htmlFor="register-email" className="block text-sm font-medium text-slate-700">
+          <div className="space-y-1">
+            <label htmlFor="email" className="block text-sm font-medium text-slate-700">
               Email
             </label>
             <input
-              id="register-email"
-              name="email"
+              id="email"
               type="email"
               required
-              autoComplete="email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              placeholder="siti@perusahaan.com"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
             />
           </div>
 
-          <div>
-            <label htmlFor="register-password" className="block text-sm font-medium text-slate-700">
+          <div className="space-y-1">
+            <label htmlFor="password" className="block text-sm font-medium text-slate-700">
               Kata Sandi
             </label>
             <input
-              id="register-password"
-              name="password"
+              id="password"
               type="password"
-              minLength={8}
               required
-              autoComplete="new-password"
+              minLength={8}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              placeholder="Minimal 8 karakter"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
             />
           </div>
+
+          {errorMessage && (
+            <p
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800"
+            >
+              {errorMessage}
+            </p>
+          )}
+
+          {statusMessage && (
+            <p
+              role="status"
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+            >
+              {statusMessage}
+            </p>
+          )}
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
           >
             {submitting ? "Mendaftar..." : "Daftar"}
           </button>
         </form>
 
         <p className="mt-6 text-center text-sm text-slate-600">
-          Sudah memiliki akun?{" "}
+          Sudah punya akun?{" "}
           <Link href="/login" className="font-medium text-slate-900 underline">
             Masuk di sini
           </Link>
         </p>
-      </section>
+      </div>
     </main>
   );
 }
-
