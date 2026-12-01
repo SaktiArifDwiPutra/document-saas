@@ -596,3 +596,18 @@ class DocumentArtifact(Base):
         DateTime(timezone=True), default=utc_now, nullable=False
     )
 
+
+class InternalRequestNonce(Base):
+    """Durable HMAC request_nonce persistence for non-callback internal endpoints (M9)."""
+
+    __tablename__ = "internal_request_nonces"
+    __table_args__ = (Index("ix_internal_request_nonces_expires_at", "expires_at"),)
+
+    nonce: Mapped[str] = mapped_column(String(128), primary_key=True)
+    canonical_path: Mapped[str] = mapped_column(String(256), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+

@@ -15,9 +15,11 @@ from app.orchestration.base import (
     WorkflowDispatchRequest,
     WorkflowDispatchResult,
 )
+from app.orchestration.lease_heartbeat import run_with_attempt_heartbeat
 from app.schemas.ai import (
     SourceBundleResponse,
     WorkflowCallbackRequest,
+    WorkflowFailureCode,
 )
 from app.services.gemini import GeminiProvider, GeminiProviderError
 
@@ -43,6 +45,16 @@ class DirectWorkflowBridge(Protocol):
         request_nonce: str,
     ) -> None:
         """Submit workflow callback directly through transactional backend domain logic."""
+        ...
+
+    async def renew_lease(
+        self,
+        *,
+        job_id: UUID,
+        attempt_number: int,
+        external_execution_id: str,
+    ) -> bool:
+        """Renew running job lease directly; return False if lease was lost or expired."""
         ...
 
 
@@ -140,7 +152,7 @@ class PythonWorkflowAdapter:
 
         def _make_failure(
             *,
-            error_code: str,
+            error_code: WorkflowFailureCode,
             safe_error_message: str,
         ) -> WorkflowCallbackRequest:
             return WorkflowCallbackRequest(
@@ -158,7 +170,7 @@ class PythonWorkflowAdapter:
                 ),
                 attempt_number=attempt_num,
                 external_execution_id=exec_id,
-                error_code=error_code,  # type: ignore[arg-type]
+                error_code=error_code,
                 safe_error_message=safe_error_message,
             )
 
@@ -221,8 +233,55 @@ class PythonWorkflowAdapter:
                 message="Source bundle retrieval failure reported via signed callback.",
             )
 
+        async def _renew_attempt_lease() -> bool:
+            if not job_payload.external_execution_id:
+                return True
+            if self._direct_bridge is not None and self._client is None:
+                return await self._direct_bridge.renew_lease(
+                    job_id=job_payload.job_id,
+                    attempt_number=attempt_num,
+                    external_execution_id=exec_id,
+                )
+            if self._client is None:
+                return True
+            hb_path = job_payload.heartbeat_endpoint or (
+                f"{self._settings.api_v1_prefix}/internal/jobs/{job_payload.job_id}/heartbeat"
+            )
+            hb_body = (
+                f'{{"attempt_number":{attempt_num},"external_execution_id":"{exec_id}"}}'
+            ).encode()
+            hb_headers = self._signed_headers(
+                method="POST",
+                canonical_path=hb_path,
+                raw_body=hb_body,
+                event_id=f"pyhb-{uuid4()}",
+            )
+            res = await self._client.post(hb_path, content=hb_body, headers=hb_headers)
+            return res.status_code not in (404, 409)
+
         try:
-            ai_output = await self._gemini.generate_meeting_minutes(bundle)
+            if job_payload.external_execution_id and (
+                self._direct_bridge is not None or self._client is not None
+            ):
+                hb_interval = min(
+                    10.0,
+                    max(0.05, float(self._settings.job_lease_ttl_seconds) / 3.0),
+                )
+                ai_output, lease_lost = await run_with_attempt_heartbeat(
+                    interval_seconds=hb_interval,
+                    renew_fn=_renew_attempt_lease,
+                    work_fn=lambda: self._gemini.generate_meeting_minutes(bundle),
+                )
+                if lease_lost or ai_output is None:
+                    return WorkflowDispatchResult(
+                        accepted=True,
+                        provider="python_fallback",
+                        external_execution_id=exec_id,
+                        message="Python fallback aborted after losing job lease.",
+                    )
+            else:
+                ai_output = await self._gemini.generate_meeting_minutes(bundle)
+
             callback_payload = WorkflowCallbackRequest(
                 job_id=job_payload.job_id,
                 workflow_key=job_payload.workflow_key,

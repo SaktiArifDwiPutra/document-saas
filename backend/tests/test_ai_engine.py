@@ -1116,19 +1116,154 @@ def test_untrusted_source_tag_sanitization_and_n8n_workflow_static_validation() 
         nodes_by_name["Generate Grounded Meeting Minutes (Gemini)"]["onError"]
         == "continueErrorOutput"
     )
+    assert nodes_by_name["POST Checkpoint Heartbeat"]["onError"] == "continueErrorOutput"
+    assert nodes_by_name["POST Signed Callback to FastAPI"]["onError"] == "continueErrorOutput"
     conns = wf["connections"]
+    assert conns["Fetch Normalized Source Bundle"]["main"][0][0]["node"] == (
+        "Sign Checkpoint Heartbeat"
+    )
     assert conns["Fetch Normalized Source Bundle"]["main"][1][0]["node"] == (
-        "Build & Sign Safe Failure Callback"
+        "Build Safe Failure Outcome Payload"
+    )
+    assert conns["Check Heartbeat Lease Loss"]["main"][0][0]["node"] == (
+        "Lease Still Active After Transient Heartbeat Error?"
+    )
+    assert conns["Lease Still Active After Transient Heartbeat Error?"]["main"][1][0]["node"] == (
+        "Abort Superseded Execution Silently"
     )
     assert conns["Generate Grounded Meeting Minutes (Gemini)"]["main"][1][0]["node"] == (
-        "Build & Sign Safe Failure Callback"
+        "Build Safe Failure Outcome Payload"
     )
-    assert conns["Build & Sign Safe Failure Callback"]["main"][0][0]["node"] == (
+    assert conns["Build Workflow Outcome Payload"]["main"][0][0]["node"] == (
+        "Sign Callback Transmission"
+    )
+    assert conns["Build Safe Failure Outcome Payload"]["main"][0][0]["node"] == (
+        "Sign Callback Transmission"
+    )
+    assert conns["Sign Callback Transmission"]["main"][0][0]["node"] == (
         "POST Signed Callback to FastAPI"
     )
-    success_js = nodes_by_name["Build & Sign Workflow Callback"]["parameters"]["jsCode"]
+    assert conns["POST Signed Callback to FastAPI"]["main"][1][0]["node"] == (
+        "Classify Callback Delivery Error"
+    )
+    assert conns["Should Retry Callback?"]["main"][0][0]["node"] == (
+        "Wait Before Callback Retry"
+    )
+    assert conns["Wait Before Callback Retry"]["main"][0][0]["node"] == (
+        "Sign Callback Transmission"
+    )
+    success_js = nodes_by_name["Build Workflow Outcome Payload"]["parameters"]["jsCode"]
     assert "try {" in success_js
     assert "OUTPUT_SCHEMA_INVALID" in success_js
+    assert "attempt_number" in success_js
+    assert "outcome_id" in success_js
+
+    # Execute actual JS nodes via Node.js to prove attempt/outcome fidelity & fresh nonce retries
+    build_js = nodes_by_name["Build Workflow Outcome Payload"]["parameters"]["jsCode"]
+    sign_js = nodes_by_name["Sign Callback Transmission"]["parameters"]["jsCode"]
+    classify_js = nodes_by_name["Classify Callback Delivery Error"]["parameters"]["jsCode"]
+    hb_js = nodes_by_name["Sign Checkpoint Heartbeat"]["parameters"]["jsCode"]
+    test_secret = INTERNAL_SECRET
+    harness = """
+const buildCode = process.env.BUILD_JS;
+const signCode = process.env.SIGN_JS;
+const classifyCode = process.env.CLASSIFY_JS;
+const hbCode = process.env.HB_JS;
+const dispatch = {
+  job_id: "11111111-1111-4111-8111-111111111111",
+  workflow_key: "meeting_minutes_v1",
+  workflow_version: "v1",
+  document_type: "meeting_minutes",
+  attempt_number: 2,
+  external_execution_id: "exec-n8n-42",
+  callback_endpoint: "/api/v1/internal/workflows/callback",
+  heartbeat_endpoint: "/api/v1/internal/jobs/11111111-1111-4111-8111-111111111111/heartbeat",
+};
+function runJs(code, inputJson, extraNamed = {}) {
+  const fn = new Function("$input", "$execution", "$", "require", "process", code);
+  const $input = { first: () => ({ json: inputJson }) };
+  const $ = (name) => ({ first: () => ({ json: extraNamed[name] }) });
+  return fn($input, { id: "exec-fallback" }, $, require, process);
+}
+const mockDraft = {
+  meeting_title: "Rapat",
+  decisions: [],
+  action_items: [],
+  opinions: [],
+  proposals: [],
+  attendees: [],
+  absentees: [],
+  agenda_items: [],
+  field_statuses: {},
+  conflicts: [],
+  provenance: [],
+  warnings: [],
+};
+const built = runJs(buildCode, {
+  candidates: [{ content: { parts: [{ text: JSON.stringify(mockDraft) }] } }],
+  usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 20 }
+}, { "Receive Dispatch Payload": { body: dispatch } })[0].json;
+
+const tx1 = runJs(signCode, built)[0].json;
+const retryState = runJs(
+  classifyCode,
+  { statusCode: 503 },
+  { "Sign Callback Transmission": tx1 }
+)[0].json;
+const tx2 = runJs(signCode, retryState)[0].json;
+const terminalState = runJs(
+  classifyCode,
+  { statusCode: 409 },
+  { "Sign Callback Transmission": tx2 }
+)[0].json;
+const hb = runJs(
+  hbCode,
+  { data: { sources: [] } },
+  { "Receive Dispatch Payload": { body: dispatch } }
+)[0].json;
+console.log(JSON.stringify({ built, tx1, tx2, retryState, terminalState, hb }));
+"""
+    import shutil
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                "BUILD_JS": build_js,
+                "SIGN_JS": sign_js,
+                "CLASSIFY_JS": classify_js,
+                "HB_JS": hb_js,
+                "INTERNAL_HMAC_SECRET": test_secret,
+            },
+        )
+        out = json.loads(proc.stdout)
+        assert out["built"]["payload"]["attempt_number"] == 2
+        assert out["built"]["payload"]["external_execution_id"] == "exec-n8n-42"
+        assert str(out["built"]["payload"]["outcome_id"]).startswith("out-wf-")
+        # Retransmission keeps identical rawBody + outcome_id while rotating eventId (request_nonce)
+        assert out["tx1"]["rawBody"] == out["tx2"]["rawBody"]
+        assert out["tx1"]["eventId"] != out["tx2"]["eventId"]
+        assert out["retryState"]["shouldRetry"] is True
+        assert out["terminalState"]["shouldRetry"] is False
+        # Backend HMAC verifier accepts both signed transmissions cleanly
+        for tx in (out["tx1"], out["tx2"]):
+            verify_internal_hmac(
+                secret=test_secret,
+                provided_signature=tx["sig"],
+                timestamp=tx["ts"],
+                event_id=tx["eventId"],
+                method="POST",
+                canonical_path=tx["path"],
+                raw_body=tx["rawBody"].encode("utf-8"),
+                tolerance_seconds=300,
+                replay_guard=None,
+            )
+        hb_parsed = json.loads(out["hb"]["hbBody"])
+        assert hb_parsed == {"attempt_number": 2, "external_execution_id": "exec-n8n-42"}
 
     # Compare embedded responseJsonSchema in n8n Gemini node directly against Pydantic schema
     gemini_node = nodes_by_name["Generate Grounded Meeting Minutes (Gemini)"]
@@ -1409,20 +1544,46 @@ async def test_public_process_endpoint_e2e_python_orchestrator_upload_and_form(
                 headers=auth_h,
             )
             assert proc_upload.status_code == 202
-            proc_data = proc_upload.json()["data"]
-            assert proc_data["document"]["status"] == "review_required"
-            jobs_by_type = {j["job_type"]: j for j in proc_data["jobs"]}
-            assert set(jobs_by_type) == {"normalize", "ai_generation"}
-            assert all(j["status"] == "completed" for j in proc_data["jobs"])
-            assert (
-                datetime.fromisoformat(jobs_by_type["normalize"]["completed_at"])
-                <= datetime.fromisoformat(jobs_by_type["ai_generation"]["started_at"])
-            )
+            proc_queued = proc_upload.json()["data"]
+            assert proc_queued["document"]["status"] == "processing"
+            assert all(j["status"] == "queued" for j in proc_queued["jobs"])
+
+            # Dispatcher tick 1 executes normalize; tick 2 executes paired ai_generation (A1)
+            disp_path = "/api/v1/internal/jobs/dispatch"
+            for _ in range(2):
+                d_ts = int(time.time())
+                d_evt = f"disp-m6-{uuid4()}"
+                d_sig = compute_internal_hmac(
+                    secret=INTERNAL_SECRET,
+                    timestamp=d_ts,
+                    event_id=d_evt,
+                    method="POST",
+                    canonical_path=disp_path,
+                    raw_body=b"{}",
+                )
+                d_res = await c.post(
+                    disp_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": d_sig,
+                    },
+                )
+                assert d_res.status_code == 200
 
             detail_upload = (
                 await c.get(f"/api/v1/documents/{doc_upload_id}", headers=auth_h)
             ).json()["data"]
             assert detail_upload["status"] == "review_required"
+            jobs_by_type = {j["job_type"]: j for j in detail_upload["jobs"]}
+            assert set(jobs_by_type) == {"normalize", "ai_generation"}
+            assert all(j["status"] == "completed" for j in detail_upload["jobs"])
+            assert (
+                datetime.fromisoformat(jobs_by_type["normalize"]["completed_at"])
+                <= datetime.fromisoformat(jobs_by_type["ai_generation"]["started_at"])
+            )
+
             assert detail_upload["approved_version_id"] is None
             draft = detail_upload["current_version"]["structured_content"]
             assert "Rilis Kandidat Satu" in draft["decisions"][0]["decision"]
@@ -1436,7 +1597,10 @@ async def test_public_process_endpoint_e2e_python_orchestrator_upload_and_form(
                 headers=auth_h,
             )
             assert replay_upload.status_code == 202
-            assert replay_upload.json()["data"]["source_bundle_id"] == proc_data["source_bundle_id"]
+            assert (
+                replay_upload.json()["data"]["source_bundle_id"]
+                == proc_queued["source_bundle_id"]
+            )
 
             # Doc B: Form-only document skips normalize job -> directly ai_generation
             doc_form_id = (
@@ -1463,9 +1627,34 @@ async def test_public_process_endpoint_e2e_python_orchestrator_upload_and_form(
                 headers=auth_h,
             )
             assert proc_form.status_code == 202
-            form_data = proc_form.json()["data"]
-            assert [j["job_type"] for j in form_data["jobs"]] == ["ai_generation"]
-            assert form_data["document"]["status"] == "review_required"
+            form_queued = proc_form.json()["data"]
+            assert [j["job_type"] for j in form_queued["jobs"]] == ["ai_generation"]
+
+            d_ts = int(time.time())
+            d_evt = f"disp-m6-form-{uuid4()}"
+            d_sig = compute_internal_hmac(
+                secret=INTERNAL_SECRET,
+                timestamp=d_ts,
+                event_id=d_evt,
+                method="POST",
+                canonical_path=disp_path,
+                raw_body=b"{}",
+            )
+            assert (
+                await c.post(
+                    disp_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": d_sig,
+                    },
+                )
+            ).status_code == 200
+            form_detail = (
+                await c.get(f"/api/v1/documents/{doc_form_id}", headers=auth_h)
+            ).json()["data"]
+            assert form_detail["status"] == "review_required"
 
         async with session_factory() as session:
             wallet = await session.scalar(
@@ -1530,8 +1719,32 @@ async def test_dispatch_and_worker_failures_release_credits_and_preserve_consist
                         headers=auth_h,
                     )
                 ).json()["data"]
-                assert p1["document"]["status"] == "failed"
-                assert p1["jobs"][0]["status"] == "failed"
+                assert p1["jobs"][0]["status"] == "queued"
+
+                d_ts = int(time.time())
+                d_evt = f"disp-n8n-down-{uuid4()}"
+                d_path = "/api/v1/internal/jobs/dispatch"
+                await c.post(
+                    d_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": compute_internal_hmac(
+                            secret=INTERNAL_SECRET,
+                            timestamp=d_ts,
+                            event_id=d_evt,
+                            method="POST",
+                            canonical_path=d_path,
+                            raw_body=b"{}",
+                        ),
+                    },
+                )
+                d1_detail = (
+                    await c.get(f"/api/v1/documents/{doc1}", headers=auth_h)
+                ).json()["data"]
+                assert d1_detail["status"] == "failed"
+                assert d1_detail["jobs"][0]["status"] == "failed"
 
         n8n_calls = 0
 
@@ -1579,12 +1792,55 @@ async def test_dispatch_and_worker_failures_release_credits_and_preserve_consist
                     )
                 ).json()["data"]
                 assert p2["document"]["status"] == "processing"
-                assert p2["jobs"][0]["status"] == "running"
-                # Duplicate replay does not trigger second n8n dispatch
+                assert p2["jobs"][0]["status"] == "queued"
+
+                d_ts = int(time.time())
+                d_evt = f"disp-n8n-ok-{uuid4()}"
+                d_path = "/api/v1/internal/jobs/dispatch"
+                await c.post(
+                    d_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": compute_internal_hmac(
+                            secret=INTERNAL_SECRET,
+                            timestamp=d_ts,
+                            event_id=d_evt,
+                            method="POST",
+                            canonical_path=d_path,
+                            raw_body=b"{}",
+                        ),
+                    },
+                )
+                d2_detail = (
+                    await c.get(f"/api/v1/documents/{doc2}", headers=auth_h)
+                ).json()["data"]
+                assert d2_detail["status"] == "processing"
+                assert d2_detail["jobs"][0]["status"] == "running"
+                # Duplicate replay + dispatcher run does not trigger second n8n dispatch
                 await c.post(
                     f"/api/v1/documents/{doc2}/process",
                     json={"idempotency_key": "n8n-ok-1"},
                     headers=auth_h,
+                )
+                d_ts2 = int(time.time())
+                d_evt2 = f"disp-n8n-ok2-{uuid4()}"
+                await c.post(
+                    d_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts2),
+                        "X-Internal-Event-Id": d_evt2,
+                        "X-Internal-Signature": compute_internal_hmac(
+                            secret=INTERNAL_SECRET,
+                            timestamp=d_ts2,
+                            event_id=d_evt2,
+                            method="POST",
+                            canonical_path=d_path,
+                            raw_body=b"{}",
+                        ),
+                    },
                 )
                 assert n8n_calls == 1
 
@@ -1642,8 +1898,31 @@ async def test_dispatch_and_worker_failures_release_credits_and_preserve_consist
                 proc = (
                     await c.post(f"/api/v1/documents/{doc_id}/process", headers=auth_h)
                 ).json()["data"]
-                assert proc["document"]["status"] == "failed"
-                assert proc["jobs"][0]["error_code"] == "AI_PROVIDER_RATE_LIMIT"
+                assert proc["jobs"][0]["status"] == "queued"
+                d_ts = int(time.time())
+                d_evt = f"disp-gem429-{uuid4()}"
+                d_path = "/api/v1/internal/jobs/dispatch"
+                await c.post(
+                    d_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": compute_internal_hmac(
+                            secret=INTERNAL_SECRET,
+                            timestamp=d_ts,
+                            event_id=d_evt,
+                            method="POST",
+                            canonical_path=d_path,
+                            raw_body=b"{}",
+                        ),
+                    },
+                )
+                doc429 = (
+                    await c.get(f"/api/v1/documents/{doc_id}", headers=auth_h)
+                ).json()["data"]
+                assert doc429["status"] == "failed"
+                assert doc429["jobs"][0]["error_code"] == "AI_PROVIDER_RATE_LIMIT"
 
         async with sf2() as session:
             wallet = await session.scalar(
@@ -1715,8 +1994,31 @@ async def test_dispatch_and_worker_failures_release_credits_and_preserve_consist
                 p3 = (
                     await c.post(f"/api/v1/documents/{doc3}/process", headers=auth_h)
                 ).json()["data"]
-                assert p3["document"]["status"] == "failed"
-                by_type = {j["job_type"]: j for j in p3["jobs"]}
+                assert all(j["status"] == "queued" for j in p3["jobs"])
+                d_ts = int(time.time())
+                d_evt = f"disp-wrkdown-{uuid4()}"
+                d_path = "/api/v1/internal/jobs/dispatch"
+                await c.post(
+                    d_path,
+                    content=b"{}",
+                    headers={
+                        "X-Internal-Timestamp": str(d_ts),
+                        "X-Internal-Event-Id": d_evt,
+                        "X-Internal-Signature": compute_internal_hmac(
+                            secret=INTERNAL_SECRET,
+                            timestamp=d_ts,
+                            event_id=d_evt,
+                            method="POST",
+                            canonical_path=d_path,
+                            raw_body=b"{}",
+                        ),
+                    },
+                )
+                doc3_detail = (
+                    await c.get(f"/api/v1/documents/{doc3}", headers=auth_h)
+                ).json()["data"]
+                assert doc3_detail["status"] == "failed"
+                by_type = {j["job_type"]: j for j in doc3_detail["jobs"]}
                 assert by_type["normalize"]["status"] == "failed"
                 assert by_type["ai_generation"]["status"] == "cancelled"
 

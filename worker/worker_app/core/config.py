@@ -43,6 +43,12 @@ _ALLOWLISTED_ROOT_ENV_KEYS: tuple[str, ...] = (
     "worker_callback_max_attempts",
     "worker_callback_retry_base_seconds",
     "worker_shutdown_grace_seconds",
+    "worker_outbox_db_path",
+    "worker_outbox_poll_interval_seconds",
+    "worker_outbox_max_delivery_attempts",
+    "worker_outbox_retry_base_seconds",
+    "worker_outbox_retry_max_seconds",
+    "worker_outbox_retention_seconds",
 )
 
 
@@ -140,6 +146,12 @@ class WorkerSettings(BaseSettings):
     worker_callback_max_attempts: int = Field(default=3, ge=1, le=10)
     worker_callback_retry_base_seconds: float = Field(default=0.25, ge=0.01, le=30.0)
     worker_shutdown_grace_seconds: float = Field(default=5.0, ge=0.05, le=60.0)
+    worker_outbox_db_path: str | None = None
+    worker_outbox_poll_interval_seconds: float = Field(default=1.0, ge=0.02, le=60.0)
+    worker_outbox_max_delivery_attempts: int = Field(default=12, ge=1, le=100)
+    worker_outbox_retry_base_seconds: float = Field(default=0.5, ge=0.01, le=60.0)
+    worker_outbox_retry_max_seconds: float = Field(default=60.0, ge=0.05, le=3600.0)
+    worker_outbox_retention_seconds: int = Field(default=86_400, ge=1, le=604_800)
 
     @model_validator(mode="before")
     @classmethod
@@ -227,6 +239,17 @@ class WorkerSettings(BaseSettings):
                 normalize_http_origin(self.backend_internal_base_url, require_base_url=True)
             )
         return origins
+
+    def resolve_outbox_db_path(self) -> Path | None:
+        """Return configured SQLite outbox/replay DB path (None signals isolated test temp DB)."""
+        if self.worker_outbox_db_path is not None:
+            cleaned = self.worker_outbox_db_path.strip()
+            if not cleaned:
+                raise ValueError("worker_outbox_db_path must not be blank")
+            return Path(cleaned)
+        if self.environment == "test":
+            return None
+        return _REPO_ROOT / ".local-data" / "worker" / "callback_outbox.sqlite3"
 
 
 @lru_cache(maxsize=1)

@@ -62,7 +62,7 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
     alembic_cfg.set_main_option("sqlalchemy.url", async_url)
 
     script_dir = ScriptDirectory.from_config(alembic_cfg)
-    assert script_dir.get_heads() == ["0008_m9_jobs_reliability"]
+    assert script_dir.get_heads() == ["0009_m9_internal_request_nonces"]
 
     command.upgrade(alembic_cfg, "head")
 
@@ -91,6 +91,7 @@ def test_alembic_baseline_upgrade_and_downgrade(tmp_path: Path) -> None:
             "jobs",
             "job_attempts",
             "workflow_callback_events",
+            "internal_request_nonces",
             "usage_events",
             "document_artifacts",
         }.issubset(tables)
@@ -163,7 +164,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
 
         command.upgrade(alembic_cfg, "head")
         assert asyncio.run(_fetch_alembic_versions(test_db_url)) == [
-            "0008_m9_jobs_reliability"
+            "0009_m9_internal_request_nonces"
         ]
         pg_tables = asyncio.run(_fetch_pg_tables(test_db_url))
         assert {
@@ -187,6 +188,7 @@ def test_alembic_baseline_upgrade_and_downgrade_postgresql(tmp_path: Path) -> No
             "jobs",
             "job_attempts",
             "workflow_callback_events",
+            "internal_request_nonces",
             "usage_events",
             "document_artifacts",
         }.issubset(pg_tables)

@@ -6,6 +6,7 @@ import io
 import re
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
@@ -120,7 +121,12 @@ def _is_safe_external_rel(elem: ET.Element) -> bool:
     return False
 
 
-def _normalize_docx(data: bytes, settings: WorkerSettings) -> tuple[str, dict[str, object]]:
+def _normalize_docx(
+    data: bytes,
+    settings: WorkerSettings,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, dict[str, object]]:
     if not data.startswith(b"PK\x03\x04"):
         raise NormalizationError("UPLOAD_REJECTED", "Magic bytes DOCX tidak valid.")
 
@@ -143,6 +149,8 @@ def _normalize_docx(data: bytes, settings: WorkerSettings) -> tuple[str, dict[st
                 )
             seen: set[str] = set()
             for info in infos:
+                if cancel_check is not None:
+                    cancel_check()
                 norm_name = info.filename.replace("\\", "/")
                 if (
                     norm_name.startswith("/")
@@ -209,6 +217,8 @@ def _normalize_docx(data: bytes, settings: WorkerSettings) -> tuple[str, dict[st
             raise NormalizationError("UPLOAD_REJECTED", "Printer settings DOCX tidak valid.")
 
     for name, raw in entries.items():
+        if cancel_check is not None:
+            cancel_check()
         lowered = name.lower()
         if name == "[Content_Types].xml":
             continue
@@ -536,7 +546,12 @@ def _decompress_pdf_flate_stream(raw_stream: bytes, *, max_bytes: int) -> bytes:
     )
 
 
-def _normalize_pdf(data: bytes, settings: WorkerSettings) -> tuple[str, dict[str, object]]:
+def _normalize_pdf(
+    data: bytes,
+    settings: WorkerSettings,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, dict[str, object]]:
     if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
         raise NormalizationError("UPLOAD_REJECTED", "Header atau penanda PDF tidak valid.")
     if _PDF_ENCRYPT_RE.search(data):
@@ -557,6 +572,8 @@ def _normalize_pdf(data: bytes, settings: WorkerSettings) -> tuple[str, dict[str
     saw_stream = False
 
     while True:
+        if cancel_check is not None:
+            cancel_check()
         match = re.search(rb"stream(?:\r\n|\n|\r)", data[search_pos:])
         if match is None:
             break
@@ -617,6 +634,8 @@ def _normalize_pdf(data: bytes, settings: WorkerSettings) -> tuple[str, dict[str
     page_blocks: list[str] = []
     segment_count = 0
     for buf in content_buffers:
+        if cancel_check is not None:
+            cancel_check()
         lines = _extract_pdf_text_from_stream(buf)
         if lines:
             segment_count += len(lines)
@@ -651,8 +670,11 @@ def normalize_file_bytes(
     content_type: str,
     data: bytes,
     settings: WorkerSettings,
+    cancel_check: Callable[[], None] | None = None,
 ) -> NormalizedSourceResult:
     """Validate and extract normalized plain text from uploaded DOCX, PDF, or TXT bytes."""
+    if cancel_check is not None:
+        cancel_check()
     if not data or len(data) > settings.max_file_size_bytes:
         raise NormalizationError("UPLOAD_REJECTED", "Ukuran file tidak memenuhi batas aman.")
 
@@ -661,9 +683,9 @@ def normalize_file_bytes(
     if ext == ".docx" and (
         mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     ):
-        text, meta = _normalize_docx(data, settings)
+        text, meta = _normalize_docx(data, settings, cancel_check=cancel_check)
     elif ext == ".pdf" and mime == "application/pdf":
-        text, meta = _normalize_pdf(data, settings)
+        text, meta = _normalize_pdf(data, settings, cancel_check=cancel_check)
     elif ext == ".txt" and mime == "text/plain":
         text, meta = _normalize_txt(data)
     else:

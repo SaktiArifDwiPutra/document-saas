@@ -91,13 +91,126 @@
       }
     },
     {
+      "id": "sign-checkpoint-heartbeat",
+      "name": "Sign Checkpoint Heartbeat",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        220
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require(\"crypto\");\nconst dispatch = $(\"Receive Dispatch Payload\").first().json.body;\nconst bundleResponse = $input.first().json;\nconst path = dispatch.heartbeat_endpoint || `/api/v1/internal/jobs/${dispatch.job_id}/heartbeat`;\nconst hbBody = JSON.stringify({\n  attempt_number: Number(dispatch.attempt_number || 1),\n  external_execution_id: String(dispatch.external_execution_id || $execution.id || \"\")\n});\nconst ts = Math.floor(Date.now() / 1000);\nconst eventId = `n8n-hb-${crypto.randomUUID()}`;\nconst canonical = `${ts}.${eventId}.POST.${path}.${hbBody}`;\nconst sig = crypto.createHmac(\"sha256\", process.env.INTERNAL_HMAC_SECRET || \"\").update(canonical).digest(\"hex\");\nreturn [{ json: { bundleResponse, path, hbBody, ts, eventId, sig } }];"
+      }
+    },
+    {
+      "id": "post-checkpoint-heartbeat",
+      "name": "POST Checkpoint Heartbeat",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        220
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.BACKEND_INTERNAL_BASE_URL || \"http://host.docker.internal:8000\") + $json.path }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Internal-Timestamp",
+              "value": "={{ String($json.ts) }}"
+            },
+            {
+              "name": "X-Internal-Event-Id",
+              "value": "={{ $json.eventId }}"
+            },
+            {
+              "name": "X-Internal-Signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.hbBody }}",
+        "options": {
+          "timeout": 5000
+        }
+      }
+    },
+    {
+      "id": "restore-bundle-after-hb",
+      "name": "Restore Source Bundle Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        140
+      ],
+      "parameters": {
+        "jsCode": "const hbNode = $(\"Sign Checkpoint Heartbeat\").first().json;\nreturn [{ json: hbNode.bundleResponse }];"
+      }
+    },
+    {
+      "id": "check-heartbeat-error",
+      "name": "Check Heartbeat Lease Loss",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const errItem = $input.first()?.json || {};\nconst statusCode = Number(errItem?.error?.status || errItem?.statusCode || errItem?.error?.httpCode || 0);\nconst leaseLost = statusCode === 404 || statusCode === 409;\nconst hbNode = $(\"Sign Checkpoint Heartbeat\").first().json;\nreturn [{ json: { leaseLost, statusCode, bundleResponse: hbNode.bundleResponse } }];"
+      }
+    },
+    {
+      "id": "should-continue-after-hb-err",
+      "name": "Lease Still Active After Transient Heartbeat Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.leaseLost }}",
+              "value2": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "abort-stale-execution",
+      "name": "Abort Superseded Execution Silently",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        400
+      ],
+      "parameters": {}
+    },
+    {
       "id": "call-gemini",
       "name": "Generate Grounded Meeting Minutes (Gemini)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1040,
-        220
+        1440,
+        180
       ],
       "onError": "continueErrorOutput",
       "credentials": {
@@ -120,29 +233,42 @@
       }
     },
     {
-      "id": "sign-success-callback",
-      "name": "Build & Sign Workflow Callback",
+      "id": "build-success-outcome",
+      "name": "Build Workflow Outcome Payload",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1260,
-        220
+        1660,
+        180
       ],
       "parameters": {
-        "jsCode": "const crypto = require(\"crypto\");\nconst dispatch = $(\"Receive Dispatch Payload\").first().json.body;\nconst geminiRes = $input.first().json || {};\nconst usageMeta = geminiRes.usageMetadata || {};\nconst providerMetadata = {\n  provider: \"gemini\",\n  model: geminiRes.modelVersion || \"gemini-2.5-flash\",\n  input_tokens: Number(usageMeta.promptTokenCount || 0),\n  output_tokens: Number(usageMeta.candidatesTokenCount || 0),\n  estimated_cost_minor_units: 0,\n  duration_ms: 0\n};\nlet payload;\ntry {\n  const rawText = geminiRes?.candidates?.[0]?.content?.parts?.[0]?.text;\n  if (typeof rawText !== \"string\" || !rawText.trim()) {\n    throw new Error(\"Empty Gemini response text\");\n  }\n  const parsedResult = JSON.parse(rawText);\n  if (!parsedResult || typeof parsedResult !== \"object\" || Array.isArray(parsedResult)) {\n    throw new Error(\"Gemini output must be a JSON object\");\n  }\n  payload = {\n    job_id: dispatch.job_id,\n    workflow_key: dispatch.workflow_key,\n    workflow_version: dispatch.workflow_version,\n    document_type: dispatch.document_type,\n    event_type: \"completed\",\n    external_execution_id: $execution.id,\n    result: parsedResult,\n    provider_metadata: providerMetadata\n  };\n} catch (_err) {\n  payload = {\n    job_id: dispatch.job_id,\n    workflow_key: dispatch.workflow_key,\n    workflow_version: dispatch.workflow_version,\n    document_type: dispatch.document_type,\n    event_type: \"failed\",\n    external_execution_id: $execution.id,\n    error_code: \"OUTPUT_SCHEMA_INVALID\",\n    safe_error_message: \"Keluaran penyedia AI tidak valid atau gagal diurai.\",\n    provider_metadata: providerMetadata\n  };\n}\nconst rawBody = JSON.stringify(payload);\nconst ts = Math.floor(Date.now() / 1000);\nconst eventId = `n8n-cb-${crypto.randomUUID()}`;\nconst path = dispatch.callback_endpoint;\nconst canonical = `${ts}.${eventId}.POST.${path}.${rawBody}`;\nconst sig = crypto.createHmac(\"sha256\", process.env.INTERNAL_HMAC_SECRET || \"\").update(canonical).digest(\"hex\");\nreturn [{ json: { path, rawBody, ts, eventId, sig } }];"
+        "jsCode": "const crypto = require(\"crypto\");\nconst dispatch = $(\"Receive Dispatch Payload\").first().json.body;\nconst attemptNumber = Number(dispatch.attempt_number || 1);\nconst executionId = String(dispatch.external_execution_id || $execution.id || \"\");\nconst geminiRes = $input.first().json || {};\nconst usageMeta = geminiRes.usageMetadata || {};\nconst providerMetadata = {\n  provider: \"gemini\",\n  model: geminiRes.modelVersion || \"gemini-2.5-flash\",\n  input_tokens: Number(usageMeta.promptTokenCount || 0),\n  output_tokens: Number(usageMeta.candidatesTokenCount || 0),\n  estimated_cost_minor_units: 0,\n  duration_ms: 0\n};\nlet payload;\ntry {\n  const rawText = geminiRes?.candidates?.[0]?.content?.parts?.[0]?.text;\n  if (typeof rawText !== \"string\" || !rawText.trim()) {\n    throw new Error(\"Empty Gemini response text\");\n  }\n  const parsedResult = JSON.parse(rawText);\n  if (!parsedResult || typeof parsedResult !== \"object\" || Array.isArray(parsedResult)) {\n    throw new Error(\"Gemini output must be a JSON object\");\n  }\n  const outcomeDigest = crypto\n    .createHash(\"sha256\")\n    .update(`workflow:${dispatch.job_id}:${attemptNumber}:${executionId}:completed:${JSON.stringify(parsedResult)}`)\n    .digest(\"hex\");\n  payload = {\n    job_id: dispatch.job_id,\n    workflow_key: dispatch.workflow_key,\n    workflow_version: dispatch.workflow_version,\n    document_type: dispatch.document_type,\n    attempt_number: attemptNumber,\n    outcome_id: `out-wf-${outcomeDigest}`,\n    event_type: \"completed\",\n    external_execution_id: executionId,\n    result: parsedResult,\n    provider_metadata: providerMetadata\n  };\n} catch (_err) {\n  const outcomeDigest = crypto\n    .createHash(\"sha256\")\n    .update(`workflow:${dispatch.job_id}:${attemptNumber}:${executionId}:failed:OUTPUT_SCHEMA_INVALID`)\n    .digest(\"hex\");\n  payload = {\n    job_id: dispatch.job_id,\n    workflow_key: dispatch.workflow_key,\n    workflow_version: dispatch.workflow_version,\n    document_type: dispatch.document_type,\n    attempt_number: attemptNumber,\n    outcome_id: `out-wf-${outcomeDigest}`,\n    event_type: \"failed\",\n    external_execution_id: executionId,\n    error_code: \"OUTPUT_SCHEMA_INVALID\",\n    safe_error_message: \"Keluaran penyedia AI tidak valid atau gagal diurai.\",\n    provider_metadata: providerMetadata\n  };\n}\nconst rawBody = JSON.stringify(payload);\nreturn [{ json: { path: dispatch.callback_endpoint, payload, rawBody, retryCount: 0, maxRetries: 4 } }];"
       }
     },
     {
-      "id": "sign-failure-callback",
-      "name": "Build & Sign Safe Failure Callback",
+      "id": "build-failure-outcome",
+      "name": "Build Safe Failure Outcome Payload",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1040,
-        440
+        1440,
+        520
       ],
       "parameters": {
-        "jsCode": "const crypto = require(\"crypto\");\nconst dispatch = $(\"Receive Dispatch Payload\").first().json.body;\nconst errItem = $input.first()?.json || {};\nconst statusCode = Number(errItem?.error?.status || errItem?.statusCode || 0);\nconst errMsg = String(errItem?.error?.message || errItem?.message || \"\").toLowerCase();\nlet errorCode = \"AI_PROVIDER_ERROR\";\nlet safeMessage = \"Pemrosesan workflow AI mengalami kegagalan.\";\nif (dispatch.document_type !== \"meeting_minutes\") {\n  errorCode = \"UNSUPPORTED_DOCUMENT_TYPE\";\n  safeMessage = \"Tipe dokumen belum didukung pada workflow n8n ini.\";\n} else if (statusCode === 429) {\n  errorCode = \"AI_PROVIDER_RATE_LIMIT\";\n  safeMessage = \"Batas laju permintaan penyedia AI tercapai.\";\n} else if (errMsg.includes(\"timeout\") || errMsg.includes(\"timed out\") || statusCode === 408 || statusCode === 504) {\n  errorCode = \"AI_PROVIDER_TIMEOUT\";\n  safeMessage = \"Permintaan ke layanan internal atau penyedia AI melebihi batas waktu.\";\n} else if (statusCode === 404 || statusCode === 409 || statusCode === 410) {\n  errorCode = \"INVALID_INPUT\";\n  safeMessage = \"Bundel sumber dokumen tidak tersedia atau tidak lagi valid.\";\n}\nconst payload = {\n  job_id: dispatch.job_id,\n  workflow_key: dispatch.workflow_key,\n  workflow_version: dispatch.workflow_version,\n  document_type: dispatch.document_type,\n  event_type: \"failed\",\n  external_execution_id: $execution.id,\n  error_code: errorCode,\n  safe_error_message: safeMessage\n};\nconst rawBody = JSON.stringify(payload);\nconst ts = Math.floor(Date.now() / 1000);\nconst eventId = `n8n-fail-${crypto.randomUUID()}`;\nconst path = dispatch.callback_endpoint;\nconst canonical = `${ts}.${eventId}.POST.${path}.${rawBody}`;\nconst sig = crypto.createHmac(\"sha256\", process.env.INTERNAL_HMAC_SECRET || \"\").update(canonical).digest(\"hex\");\nreturn [{ json: { path, rawBody, ts, eventId, sig } }];"
+        "jsCode": "const crypto = require(\"crypto\");\nconst dispatch = $(\"Receive Dispatch Payload\").first().json.body;\nconst attemptNumber = Number(dispatch.attempt_number || 1);\nconst executionId = String(dispatch.external_execution_id || $execution.id || \"\");\nconst errItem = $input.first()?.json || {};\nconst statusCode = Number(errItem?.error?.status || errItem?.statusCode || 0);\nconst errMsg = String(errItem?.error?.message || errItem?.message || \"\").toLowerCase();\nlet errorCode = \"AI_PROVIDER_ERROR\";\nlet safeMessage = \"Pemrosesan workflow AI mengalami kegagalan.\";\nif (dispatch.document_type !== \"meeting_minutes\") {\n  errorCode = \"UNSUPPORTED_DOCUMENT_TYPE\";\n  safeMessage = \"Tipe dokumen belum didukung pada workflow n8n ini.\";\n} else if (statusCode === 429) {\n  errorCode = \"AI_PROVIDER_RATE_LIMIT\";\n  safeMessage = \"Batas laju permintaan penyedia AI tercapai.\";\n} else if (errMsg.includes(\"timeout\") || errMsg.includes(\"timed out\") || statusCode === 408 || statusCode === 504) {\n  errorCode = \"AI_PROVIDER_TIMEOUT\";\n  safeMessage = \"Permintaan ke layanan internal atau penyedia AI melebihi batas waktu.\";\n} else if (statusCode === 404 || statusCode === 409 || statusCode === 410) {\n  errorCode = \"INVALID_INPUT\";\n  safeMessage = \"Bundel sumber dokumen tidak tersedia atau tidak lagi valid.\";\n}\nconst outcomeDigest = crypto\n  .createHash(\"sha256\")\n  .update(`workflow:${dispatch.job_id}:${attemptNumber}:${executionId}:failed:${errorCode}`)\n  .digest(\"hex\");\nconst payload = {\n  job_id: dispatch.job_id,\n  workflow_key: dispatch.workflow_key,\n  workflow_version: dispatch.workflow_version,\n  document_type: dispatch.document_type,\n  attempt_number: attemptNumber,\n  outcome_id: `out-wf-${outcomeDigest}`,\n  event_type: \"failed\",\n  external_execution_id: executionId,\n  error_code: errorCode,\n  safe_error_message: safeMessage\n};\nconst rawBody = JSON.stringify(payload);\nreturn [{ json: { path: dispatch.callback_endpoint, payload, rawBody, retryCount: 0, maxRetries: 4 } }];"
+      }
+    },
+    {
+      "id": "sign-callback-transmission",
+      "name": "Sign Callback Transmission",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require(\"crypto\");\nconst item = $input.first().json;\nconst ts = Math.floor(Date.now() / 1000);\nconst eventId = `n8n-cb-${crypto.randomUUID()}`;\nconst canonical = `${ts}.${eventId}.POST.${item.path}.${item.rawBody}`;\nconst sig = crypto.createHmac(\"sha256\", process.env.INTERNAL_HMAC_SECRET || \"\").update(canonical).digest(\"hex\");\nreturn [{\n  json: {\n    path: item.path,\n    rawBody: item.rawBody,\n    retryCount: Number(item.retryCount || 0),\n    maxRetries: Number(item.maxRetries || 4),\n    ts,\n    eventId,\n    sig\n  }\n}];"
       }
     },
     {
@@ -151,9 +277,10 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1480,
+        2100,
         300
       ],
+      "onError": "continueErrorOutput",
       "parameters": {
         "method": "POST",
         "url": "={{ ($env.BACKEND_INTERNAL_BASE_URL || \"http://host.docker.internal:8000\") + $json.path }}",
@@ -186,6 +313,53 @@
           "timeout": 10000
         }
       }
+    },
+    {
+      "id": "classify-callback-error",
+      "name": "Classify Callback Delivery Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2320,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const errItem = $input.first()?.json || {};\nconst prev = $(\"Sign Callback Transmission\").first().json;\nconst statusCode = Number(errItem?.error?.status || errItem?.statusCode || errItem?.error?.httpCode || 0);\nconst nextRetry = Number(prev.retryCount || 0) + 1;\nconst maxRetries = Number(prev.maxRetries || 4);\nconst retryableStatus = statusCode === 0 || statusCode === 429 || statusCode >= 500;\nconst shouldRetry = retryableStatus && nextRetry <= maxRetries;\nreturn [{\n  json: {\n    path: prev.path,\n    rawBody: prev.rawBody,\n    retryCount: nextRetry,\n    maxRetries,\n    statusCode,\n    shouldRetry\n  }\n}];"
+      }
+    },
+    {
+      "id": "should-retry-callback",
+      "name": "Should Retry Callback?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2520,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.shouldRetry }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wait-callback-retry",
+      "name": "Wait Before Callback Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2320,
+        620
+      ],
+      "parameters": {
+        "amount": 5,
+        "unit": "seconds"
+      }
     }
   ],
   "connections": {
@@ -211,7 +385,7 @@
         ],
         [
           {
-            "node": "Build & Sign Safe Failure Callback",
+            "node": "Build Safe Failure Outcome Payload",
             "type": "main",
             "index": 0
           }
@@ -233,14 +407,83 @@
       "main": [
         [
           {
-            "node": "Generate Grounded Meeting Minutes (Gemini)",
+            "node": "Sign Checkpoint Heartbeat",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Build & Sign Safe Failure Callback",
+            "node": "Build Safe Failure Outcome Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Checkpoint Heartbeat": {
+      "main": [
+        [
+          {
+            "node": "POST Checkpoint Heartbeat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST Checkpoint Heartbeat": {
+      "main": [
+        [
+          {
+            "node": "Restore Source Bundle Context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Heartbeat Lease Loss",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Source Bundle Context": {
+      "main": [
+        [
+          {
+            "node": "Generate Grounded Meeting Minutes (Gemini)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Heartbeat Lease Loss": {
+      "main": [
+        [
+          {
+            "node": "Lease Still Active After Transient Heartbeat Error?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lease Still Active After Transient Heartbeat Error?": {
+      "main": [
+        [
+          {
+            "node": "Restore Source Bundle Context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Abort Superseded Execution Silently",
             "type": "main",
             "index": 0
           }
@@ -251,21 +494,43 @@
       "main": [
         [
           {
-            "node": "Build & Sign Workflow Callback",
+            "node": "Build Workflow Outcome Payload",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Build & Sign Safe Failure Callback",
+            "node": "Build Safe Failure Outcome Payload",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Build & Sign Workflow Callback": {
+    "Build Workflow Outcome Payload": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Transmission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Safe Failure Outcome Payload": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Transmission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Callback Transmission": {
       "main": [
         [
           {
@@ -276,11 +541,46 @@
         ]
       ]
     },
-    "Build & Sign Safe Failure Callback": {
+    "POST Signed Callback to FastAPI": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Classify Callback Delivery Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Callback Delivery Error": {
       "main": [
         [
           {
-            "node": "POST Signed Callback to FastAPI",
+            "node": "Should Retry Callback?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Retry Callback?": {
+      "main": [
+        [
+          {
+            "node": "Wait Before Callback Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Wait Before Callback Retry": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Transmission",
             "type": "main",
             "index": 0
           }

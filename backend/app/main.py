@@ -51,6 +51,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if (needs_seed or needs_sweeper) and session_factory is None:
             sweeper_engine = create_engine(resolved_settings.database_url)
             session_factory = create_session_factory(sweeper_engine)
+        if session_factory is not None:
+            app.state.db_session_factory = session_factory
+
+        wake_event = asyncio.Event()
+        app.state.sweeper_wake_event = wake_event
 
         if needs_seed and session_factory is not None:
             seed_storage = getattr(app.state, "sweeper_storage", None) or get_object_storage(
@@ -62,14 +67,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if needs_sweeper and session_factory is not None:
             async def _run_sweeper() -> None:
                 while not stop_event.is_set():
+                    wake_wait = asyncio.create_task(wake_event.wait())
+                    stop_wait = asyncio.create_task(stop_event.wait())
                     try:
-                        await asyncio.wait_for(
-                            stop_event.wait(),
+                        _, pending = await asyncio.wait(
+                            {wake_wait, stop_wait},
                             timeout=resolved_settings.job_sweeper_interval_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                        return
-                    except TimeoutError:
-                        pass
+                        for pending_task in pending:
+                            pending_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await pending_task
+                    finally:
+                        wake_event.clear()
 
                     if stop_event.is_set():
                         return
@@ -94,7 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 storage=sweep_storage,
                                 replay_guard=get_internal_replay_guard(resolved_settings),
                                 gemini_provider=gemini,
-                                loopback_client=None,
+                                loopback_client=getattr(app.state, "loopback_client", None),
                                 worker_http_client=getattr(app.state, "worker_http_client", None),
                                 n8n_http_client=getattr(app.state, "n8n_http_client", None),
                             )

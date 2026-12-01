@@ -5,9 +5,26 @@ import hmac
 import re
 import threading
 import time
+from typing import Protocol
 
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _HEX_SIG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class WorkerReplayNonceBackend(Protocol):
+    """Persistence backend for single-instance Worker HMAC replay protection."""
+
+    def check_and_record_nonce(
+        self,
+        *,
+        event_id: str,
+        timestamp: int,
+        tolerance_seconds: int,
+        max_entries: int,
+        now_timestamp: int,
+    ) -> None:
+        """Record nonce atomically or raise WorkerAuthError if replayed/saturated."""
+        ...
 
 
 class WorkerAuthError(ValueError):
@@ -15,11 +32,18 @@ class WorkerAuthError(ValueError):
 
 
 class WorkerReplayGuard:
-    """Thread-safe bounded in-process replay guard for internal HMAC event_id values."""
+    """Thread-safe bounded replay guard backed by optional durable SQLite storage."""
 
-    def __init__(self, *, tolerance_seconds: int = 300, max_entries: int = 10_000) -> None:
+    def __init__(
+        self,
+        *,
+        tolerance_seconds: int = 300,
+        max_entries: int = 10_000,
+        persistence: WorkerReplayNonceBackend | None = None,
+    ) -> None:
         self._tolerance_seconds = tolerance_seconds
         self._max_entries = max_entries
+        self._persistence = persistence
         self._seen_events: dict[str, int] = {}
         self._lock = threading.Lock()
 
@@ -32,6 +56,15 @@ class WorkerReplayGuard:
     ) -> None:
         """Reject replayed event_ids within window and fail closed if cache reaches capacity."""
         normalized_event_id = event_id.strip()
+        if self._persistence is not None:
+            self._persistence.check_and_record_nonce(
+                event_id=normalized_event_id,
+                timestamp=timestamp,
+                tolerance_seconds=self._tolerance_seconds,
+                max_entries=self._max_entries,
+                now_timestamp=now_timestamp,
+            )
+            return
         with self._lock:
             cutoff = now_timestamp - self._tolerance_seconds
             expired = [eid for eid, ts in self._seen_events.items() if ts < cutoff]

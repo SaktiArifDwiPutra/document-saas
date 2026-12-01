@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -556,8 +557,11 @@ def render_meeting_minutes_docx(
     max_file_size_bytes: int = 10 * 1024 * 1024,
     max_archive_expansion_ratio: int = 10,
     max_zip_entries: int = 1000,
+    cancel_check: Callable[[], None] | None = None,
 ) -> RenderedDocxResult:
     """Revalidate template & mapping, expand repeating action-item row, and render safely."""
+    if cancel_check is not None:
+        cancel_check()
     validated = validate_and_normalize_docx_template(
         template_bytes,
         validate_suggested_mapping=False,
@@ -565,6 +569,8 @@ def render_meeting_minutes_docx(
         max_archive_expansion_ratio=max_archive_expansion_ratio,
         max_zip_entries=max_zip_entries,
     )
+    if cancel_check is not None:
+        cancel_check()
     schema = validated.placeholder_schema
     raw_placeholders = schema.get("placeholders")
     placeholders_list = raw_placeholders if isinstance(raw_placeholders, list) else []
@@ -628,11 +634,15 @@ def render_meeting_minutes_docx(
     )
 
     # Re-enforce strict Jinja lexer + AST allowlist at the render boundary before evaluation.
+    if cancel_check is not None:
+        cancel_check()
     validate_docx_render_parts_jinja_ast(
         working_bytes,
         allowed_names_by_part=render_allowed_by_part,
     )
 
+    if cancel_check is not None:
+        cancel_check()
     all_render_allowed = (
         frozenset().union(*render_allowed_by_part.values())
         if render_allowed_by_part
@@ -646,10 +656,14 @@ def render_meeting_minutes_docx(
     tpl = docxtpl.DocxTemplate(io.BytesIO(working_bytes))
     tpl.render(context, jinja_env=jinja_env, autoescape=True)
 
+    if cancel_check is not None:
+        cancel_check()
     out_buf = io.BytesIO()
     tpl.save(out_buf)
     rendered_bytes = out_buf.getvalue()
     _verify_rendered_docx_integrity(rendered_bytes)
+    if cancel_check is not None:
+        cancel_check()
 
     return RenderedDocxResult(
         docx_bytes=rendered_bytes,

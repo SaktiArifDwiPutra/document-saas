@@ -80,16 +80,17 @@ Illustrative dispatch payload shape; finalize exact schema before implementation
 {
   "job_id": "uuid",
   "idempotency_key": "opaque-key",
+  "attempt_number": 1,
+  "external_execution_id": "ai-12345678-a1-abcd1234",
   "workflow_key": "meeting_minutes_v1",
-  "workflow_version": "1",
+  "workflow_version": "v1",
   "document_type": "meeting_minutes",
   "input_reference": {
     "source_bundle_id": "uuid",
     "retrieval_endpoint": "/api/v1/internal/source-bundles/{source_bundle_id}"
   },
-  "callback": {
-    "event_endpoint": "/api/v1/internal/workflows/callback"
-  },
+  "heartbeat_endpoint": "/api/v1/internal/jobs/{job_id}/heartbeat",
+  "callback_endpoint": "/api/v1/internal/workflows/callback",
   "issued_at": "ISO-8601 timestamp"
 }
 ```
@@ -172,9 +173,8 @@ Critical field support. - Permitted job state transition.
 
 Workflow callbacks are sent to `POST /api/v1/internal/workflows/callback` (and Python Worker callbacks are sent to `POST /api/v1/internal/workers/callback`).
 
-Callback payload and headers must contain: - Unique event ID (`event_id`). - Job ID (`job_id`). -
-Attempt/idempotency key. - Event type (`completed` or `failed`). -
-Timestamp (`timestamp`). - Structured result or safe error. - HMAC-SHA256 signature.
+Callback payload and headers must contain: - Unique per-transmission request nonce header (`X-Internal-Event-Id`). - Job ID (`job_id`). - Authoritative `attempt_number` and `external_execution_id` echoed verbatim from the dispatch payload (never replaced with `$execution.id`). - Retry-stable deterministic `outcome_id` (`out:workflow:{job_id}:a{attempt}:{external_execution_id}:{event_type}`). - Event type (`completed` or `failed`). - Timestamp (`timestamp`). - Structured result or safe error. - HMAC-SHA256 signature.
+-   Before invoking Gemini, n8n sends a signed checkpoint heartbeat to `heartbeat_endpoint` (`{attempt_number, external_execution_id}`) and aborts immediately without calling Gemini or sending a completion callback if Backend responds `404`/`409`. On transient `5xx`/`429`/network callback failures, n8n retries with a fresh `X-Internal-Event-Id` while keeping `outcome_id` and JSON body invariant.
 
 Security controls:
 1.  **Canonical Signature Format:** `HMAC-SHA256(secret, "{timestamp}.{event_id}.{METHOD}.{canonical_path}.{raw_body}")` (binding uppercase HTTP method, exact request path, timestamp, `event_id`, and raw body; `""` for bodyless `GET` requests).

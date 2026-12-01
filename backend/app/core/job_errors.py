@@ -66,8 +66,8 @@ def compute_retry_backoff_seconds(
 ) -> int:
     """Compute bounded exponential backoff delay in seconds: base * 2^(attempt - 1)."""
     exponent = max(0, attempt_number - 1)
-    delay = base_delay_seconds * (2**exponent)
-    return min(max_delay_seconds, max(1, delay))
+    delay = int(base_delay_seconds * (2**exponent))
+    return int(min(max_delay_seconds, max(1, delay)))
 
 
 def build_deterministic_outcome_id(

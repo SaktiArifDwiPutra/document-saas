@@ -214,6 +214,31 @@ async def _add_org_member(
     return member_token
 
 
+async def _dispatch_due_jobs(client: AsyncClient) -> dict[str, Any]:
+    path = "/api/v1/internal/jobs/dispatch"
+    ts = int(time.time())
+    event_id = f"m8-disp-{uuid4()}"
+    sig = compute_internal_hmac(
+        secret=INTERNAL_SECRET,
+        timestamp=ts,
+        event_id=event_id,
+        method="POST",
+        canonical_path=path,
+        raw_body=b"{}",
+    )
+    res = await client.post(
+        path,
+        content=b"{}",
+        headers={
+            "X-Internal-Timestamp": str(ts),
+            "X-Internal-Event-Id": event_id,
+            "X-Internal-Signature": sig,
+        },
+    )
+    assert res.status_code == 200
+    return dict(res.json()["data"])
+
+
 async def _create_approved_meeting_doc(
     client: AsyncClient,
     *,
@@ -265,11 +290,13 @@ async def _create_approved_meeting_doc(
         headers=headers,
     )
     assert proc_res.status_code == 202
-    assert proc_res.json()["data"]["document"]["status"] == "review_required"
+    assert proc_res.json()["data"]["document"]["status"] == "processing"
+    await _dispatch_due_jobs(client)
 
     detail_res = await client.get(f"/api/v1/documents/{doc_id}", headers=headers)
     assert detail_res.status_code == 200
     detail = detail_res.json()["data"]
+    assert detail["status"] == "review_required"
     cur_ver = detail["current_version"]
 
     # Ensure approved content also exercises explicit separated sections + action items
@@ -1280,7 +1307,10 @@ async def test_custom_action_item_mapping_full_api_lifecycle_and_constraints(
             )
             gen_r = await c.post(f"/api/v1/documents/{doc_id}/generate", headers=h)
             assert gen_r.status_code == 202
-            assert gen_r.json()["data"]["document_status"] == "completed"
+            assert gen_r.json()["data"]["job"]["status"] == "queued"
+            await _dispatch_due_jobs(c)
+            doc_done = (await c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()["data"]
+            assert doc_done["status"] == "completed"
 
             dl_url = (
                 await c.get(f"/api/v1/documents/{doc_id}/download", headers=h)
@@ -1364,17 +1394,19 @@ async def test_docx_render_approval_gate_e2e_local_and_download(tmp_path: Path) 
                 avail_before = wallet_before.available_balance
                 resv_before = wallet_before.reserved_balance
 
-            # Generate DOCX with Idempotency-Key
+            # Generate DOCX with Idempotency-Key (A1 enqueues; dispatcher renders cleanly)
             gen1 = await c.post(
                 f"/api/v1/documents/{doc_id}/generate",
                 headers={**h, "Idempotency-Key": "render-key-1"},
             )
             assert gen1.status_code == 202
-            g1_data = gen1.json()["data"]
-            assert g1_data["document_status"] == "completed"
-            assert g1_data["job"]["status"] == "completed"
-            assert g1_data["job"]["job_type"] == "docx_render"
-            artifact = g1_data["latest_artifact"]
+            g1_queued = gen1.json()["data"]
+            assert g1_queued["job"]["status"] == "queued"
+            assert g1_queued["job"]["job_type"] == "docx_render"
+            await _dispatch_due_jobs(c)
+            doc_rendered = (await c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()["data"]
+            assert doc_rendered["status"] == "completed"
+            artifact = doc_rendered["latest_artifact"]
             assert artifact is not None
             assert artifact["filename"].endswith(".docx")
 
@@ -1389,7 +1421,7 @@ async def test_docx_render_approval_gate_e2e_local_and_download(tmp_path: Path) 
                 render_resvs = (
                     await s.scalars(
                         select(CreditReservation).where(
-                            CreditReservation.job_id == UUID(g1_data["job"]["id"])
+                            CreditReservation.job_id == UUID(g1_queued["job"]["id"])
                         )
                     )
                 ).all()
@@ -1401,7 +1433,7 @@ async def test_docx_render_approval_gate_e2e_local_and_download(tmp_path: Path) 
                 headers={**h, "Idempotency-Key": "render-key-1"},
             )
             assert gen_idem.status_code == 202
-            assert gen_idem.json()["data"]["job"]["id"] == g1_data["job"]["id"]
+            assert gen_idem.json()["data"]["job"]["id"] == g1_queued["job"]["id"]
 
             # Download URL & actual signed DOCX binary check
             dl_res = await c.get(f"/api/v1/documents/{doc_id}/download", headers=h)
@@ -1456,6 +1488,7 @@ async def test_live_worker_http_integration_and_xml_escaping_with_local_disk_sto
 
     try:
         async with (
+            worker_app.router.lifespan_context(worker_app),
             AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://internal-backend"
             ) as backend_c,
@@ -1464,6 +1497,7 @@ async def test_live_worker_http_integration_and_xml_escaping_with_local_disk_sto
             ) as worker_c,
         ):
             app.state.worker_http_client = worker_c
+            app.state.loopback_client = backend_c
             worker_app.state.upload_http_client = backend_c
             worker_app.state.callback_http_client = backend_c
 
@@ -1487,10 +1521,17 @@ async def test_live_worker_http_integration_and_xml_escaping_with_local_disk_sto
 
             gen_res = await backend_c.post(f"/api/v1/documents/{doc_id}/generate", headers=h)
             assert gen_res.status_code == 202
-            g_data = gen_res.json()["data"]
-            assert g_data["document_status"] == "completed"
-            assert g_data["job"]["status"] == "completed"
-            assert g_data["latest_artifact"] is not None
+            assert gen_res.json()["data"]["job"]["status"] == "queued"
+
+            await _dispatch_due_jobs(backend_c)
+            if worker_app.state.background_execution_tasks:
+                await asyncio.gather(*list(worker_app.state.background_execution_tasks))
+
+            g_detail = (await backend_c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()[
+                "data"
+            ]
+            assert g_detail["status"] == "completed"
+            assert g_detail["latest_artifact"] is not None
 
             dl_meta_res = await backend_c.get(f"/api/v1/documents/{doc_id}/download", headers=h)
             dl_meta = dl_meta_res.json()["data"]
@@ -1593,7 +1634,9 @@ async def test_template_switching_edit_invalidation_and_stale_callbacks(
 
             g1 = await c.post(f"/api/v1/documents/{doc_id}/generate", headers=h)
             assert g1.status_code == 202
-            art1_id = g1.json()["data"]["latest_artifact"]["id"]
+            await _dispatch_due_jobs(c)
+            d_art1 = (await c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()["data"]
+            art1_id = d_art1["latest_artifact"]["id"]
 
             # 2. Switch ONLY template -> approved status & approval retained; download off
             sw_res = await c.patch(
@@ -1615,9 +1658,11 @@ async def test_template_switching_edit_invalidation_and_stale_callbacks(
             # First test fresh re-render WITHOUT re-approval and WITHOUT spending credits
             g2 = await c.post(f"/api/v1/documents/{doc_id}/generate", headers=h)
             assert g2.status_code == 202
-            g2_data = g2.json()["data"]
-            assert g2_data["document_status"] == "completed"
-            art2 = g2_data["latest_artifact"]
+            assert g2.json()["data"]["job"]["status"] == "queued"
+            await _dispatch_due_jobs(c)
+            d_art2 = (await c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()["data"]
+            assert d_art2["status"] == "completed"
+            art2 = d_art2["latest_artifact"]
             assert art2 is not None
             assert art2["id"] != art1_id
             assert art2["template_version_id"] == org_ver_id
@@ -1723,7 +1768,10 @@ async def test_template_switching_edit_invalidation_and_stale_callbacks(
             # Retry immediately without re-approval
             g_retry = await c.post(f"/api/v1/documents/{doc_id}/generate", headers=h)
             assert g_retry.status_code == 202
-            assert g_retry.json()["data"]["document_status"] == "completed"
+            assert g_retry.json()["data"]["job"]["status"] == "queued"
+            await _dispatch_due_jobs(c)
+            d_retry = (await c.get(f"/api/v1/documents/{doc_id}", headers=h)).json()["data"]
+            assert d_retry["status"] == "completed"
 
             # 5. Stale/mismatched docx_render completed & failed callbacks rejected with 409
             async with session_factory() as s:
@@ -1844,6 +1892,7 @@ async def test_download_and_generate_rbac_across_org_roles(tmp_path: Path) -> No
                     headers={"Authorization": f"Bearer {member_a_tok}"},
                 )
             ).status_code == 202
+            await _dispatch_due_jobs(c)
 
             # Member B cannot download or generate Member A's doc
             mb_h = {"Authorization": f"Bearer {member_b_tok}"}
@@ -1868,6 +1917,7 @@ async def test_download_and_generate_rbac_across_org_roles(tmp_path: Path) -> No
                 assert (
                     await c.post(f"/api/v1/documents/{doc_id}/generate", headers=high_h)
                 ).status_code == 202
+                await _dispatch_due_jobs(c)
     finally:
         await engine.dispose()
 

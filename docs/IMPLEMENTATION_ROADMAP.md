@@ -111,6 +111,8 @@ milestone hardens it.
 Exit criteria: - Retry, duplicate delivery, failure, and recovery tests
 pass.
 
+> **M9 Governance & Remediation Note (Historical Baseline):** Initial M9 implementation (`77a759f`, built on M8 baseline `5d4d724`) was committed and pushed to `origin/main` prior to final Product Owner acceptance. Per Product Owner decision, existing Git history is preserved cleanly and full reliability remediation (durable Worker outbox & `202` async execution, strict async enqueue-only public endpoints, n8n M9 attempt/heartbeat contract, attempt-scoped artifact fencing, transaction-safe credit resolution, durable replay nonces, and full PG16 concurrency coverage) is delivered via follow-up commit(s).
+
 ### M10 --- Product UI Completion
 
 Goal: - Dashboard. - Document list/history. - Template library. -

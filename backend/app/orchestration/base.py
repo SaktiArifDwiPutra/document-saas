@@ -25,6 +25,7 @@ class WorkflowDispatchRequest(BaseModel):
     workflow_version: str
     document_type: str
     input_reference: WorkflowInputReference
+    heartbeat_endpoint: str | None = None
     callback_endpoint: str
     issued_at: datetime
 

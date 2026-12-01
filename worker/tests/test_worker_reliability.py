@@ -3,8 +3,10 @@
 import asyncio
 import base64
 import json
+import sqlite3
 import threading
 import time
+from pathlib import Path
 from uuid import uuid4
 
 import docx
@@ -340,3 +342,496 @@ async def test_worker_heartbeat_renews_multiple_ticks_before_completion(
     assert res.status_code == 200
     assert res.json()["callback_delivered"] is True
     assert hb_count >= 2
+
+
+async def test_worker_atomic_capacity_reservation_and_thread_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Atomic pre-202 permit acquisition rejects excess load (503) and bounds CPU threads."""
+    import worker_app.main as worker_main
+
+    secret = "worker-capacity-hmac-secret-min-32-chars"
+    settings = WorkerSettings(
+        environment="test",
+        internal_hmac_secret=secret,
+        backend_internal_base_url="http://backend-internal",
+        worker_max_concurrent_jobs=1,
+        worker_job_queue_wait_seconds=0.05,
+        worker_heartbeat_interval_seconds=2.0,
+        worker_job_timeout_seconds=5.0,
+    )
+    app = create_worker_app(settings)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_render = worker_main.render_meeting_minutes_docx
+
+    def _blocking_render(**kwargs: object):
+        entered.set()
+        release.wait(timeout=2.0)
+        return real_render(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(worker_main, "render_meeting_minutes_docx", _blocking_render)
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.url.path == settings.worker_callback_path:
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(200, json={"success": True})
+
+    app.state.callback_http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    app.state.upload_http_client = app.state.callback_http_client
+
+    def _build_render_body(exec_id: str) -> bytes:
+        jid = uuid4()
+        key = f"workspaces/{uuid4()}/documents/{uuid4()}/artifacts/{jid}/a1_{exec_id}.docx"
+        return json.dumps(
+            {
+                "job_id": str(jid),
+                "attempt_number": 1,
+                "external_execution_id": exec_id,
+                "template_base64": _simple_docx_b64(),
+                "mapping": {"meeting_title": "meeting_title"},
+                "structured_content": {"meeting_title": "Uji Kapasitas"},
+                "document_metadata": {},
+                "output_object_key": key,
+                "upload_url": f"http://backend-internal/api/v1/storage/presigned-upload?object_key={key}",
+                "deliver_callback": True,
+                "async_execution": True,
+            }
+        ).encode("utf-8")
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://worker") as ac,
+        ):
+            b1 = _build_render_body("cap-1")
+            b2 = _build_render_body("cap-2")
+            res1 = await ac.post(
+                "/api/v1/internal/render-docx",
+                content=b1,
+                headers=_signed_headers(
+                    secret=secret, path="/api/v1/internal/render-docx", raw_body=b1
+                ),
+            )
+            assert res1.status_code == 202
+            assert res1.json()["status"] == "accepted"
+
+            assert await asyncio.to_thread(entered.wait, 2.0) is True
+            # Concurrent 2nd request while 1 slot occupied -> immediate 503 capacity rejection
+            res2 = await ac.post(
+                "/api/v1/internal/render-docx",
+                content=b2,
+                headers=_signed_headers(
+                    secret=secret, path="/api/v1/internal/render-docx", raw_body=b2
+                ),
+            )
+            assert res2.status_code == 503
+
+            release.set()
+            await asyncio.wait_for(app.state.all_executions_done.wait(), timeout=2.0)
+
+            # Slot cleanly freed once background CPU work finishes
+            b3 = _build_render_body("cap-3")
+            res3 = await ac.post(
+                "/api/v1/internal/render-docx",
+                content=b3,
+                headers=_signed_headers(
+                    secret=secret, path="/api/v1/internal/render-docx", raw_body=b3
+                ),
+            )
+            assert res3.status_code == 202
+            await asyncio.wait_for(app.state.all_executions_done.wait(), timeout=2.0)
+    finally:
+        await app.state.callback_http_client.aclose()
+
+
+async def test_worker_sqlite_outbox_survives_restart_with_same_outcome_and_fresh_nonce(
+    tmp_path: Path,
+) -> None:
+    """Post-persist SQLite outbox delivers pending outcome after restart with fresh nonce."""
+    db_file = tmp_path / "worker_restart_outbox.sqlite3"
+    secret = "worker-outbox-restart-hmac-min-32-chars"
+    settings = WorkerSettings(
+        environment="local",
+        internal_hmac_secret=secret,
+        backend_internal_base_url="http://backend-internal",
+        worker_outbox_db_path=str(db_file),
+        worker_outbox_poll_interval_seconds=0.05,
+        worker_callback_max_attempts=1,
+        worker_callback_retry_base_seconds=0.01,
+        worker_heartbeat_interval_seconds=2.0,
+    )
+
+    seen_attempts: list[tuple[str, str, str]] = []
+    job_id = uuid4()
+
+    # Instance 1: callback target returns 503 -> persisted pending in SQLite WAL
+    async def _down_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == settings.worker_callback_path:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_attempts.append(
+                (
+                    request.headers["X-Internal-Event-Id"],
+                    str(payload["outcome_id"]),
+                    "503",
+                )
+            )
+            return httpx.Response(503)
+        return httpx.Response(200)
+
+    app1 = create_worker_app(settings)
+    app1.state.callback_http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_down_handler)
+    )
+    req_body = json.dumps(
+        {
+            "job_id": str(job_id),
+            "attempt_number": 1,
+            "external_execution_id": "exec-outbox-restart",
+            "sources": [
+                {
+                    "source_id": str(uuid4()),
+                    "filename": "notes.txt",
+                    "content_type": "text/plain",
+                    "content_base64": base64.b64encode(b"Hasil normalisasi").decode("ascii"),
+                }
+            ],
+            "deliver_callback": True,
+            "async_execution": True,
+        }
+    ).encode("utf-8")
+    replay_headers = _signed_headers(
+        secret=secret,
+        path="/api/v1/internal/normalize",
+        raw_body=req_body,
+        event_id=f"c1-worker-nonce-{uuid4()}",
+    )
+
+    try:
+        async with (
+            app1.router.lifespan_context(app1),
+            AsyncClient(transport=ASGITransport(app=app1), base_url="http://worker") as ac1,
+        ):
+            r1 = await ac1.post(
+                "/api/v1/internal/normalize", content=req_body, headers=replay_headers
+            )
+            assert r1.status_code == 202
+            await asyncio.wait_for(app1.state.all_executions_done.wait(), timeout=2.0)
+
+        with sqlite3.connect(db_file) as conn:
+            row = conn.execute(
+                "SELECT status, outcome_id, delivery_attempts FROM worker_callback_outbox"
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "pending"
+            persisted_outcome = row[1]
+            assert row[2] >= 1
+    finally:
+        await app1.state.callback_http_client.aclose()
+
+    # Instance 2: fresh app pointed at same SQLite file recovers and delivers pending row
+    delivered_event = asyncio.Event()
+
+    async def _up_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == settings.worker_callback_path:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_attempts.append(
+                (
+                    request.headers["X-Internal-Event-Id"],
+                    str(payload["outcome_id"]),
+                    "200",
+                )
+            )
+            delivered_event.set()
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(200)
+
+    app2 = create_worker_app(settings)
+    app2.state.callback_http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_up_handler)
+    )
+    try:
+        async with app2.router.lifespan_context(app2):
+            await asyncio.wait_for(delivered_event.wait(), timeout=2.0)
+            # C1 Worker SQLite replay guard rejects replayed request nonce across restart!
+            async with AsyncClient(
+                transport=ASGITransport(app=app2), base_url="http://worker"
+            ) as ac2:
+                replay_res = await ac2.post(
+                    "/api/v1/internal/normalize", content=req_body, headers=replay_headers
+                )
+                assert replay_res.status_code == 401
+
+        with sqlite3.connect(db_file) as conn:
+            row2 = conn.execute(
+                "SELECT status, outcome_id FROM worker_callback_outbox"
+            ).fetchone()
+            assert row2 is not None
+            assert row2[0] == "delivered"
+            assert row2[1] == persisted_outcome
+
+        nonces_503 = [e[0] for e in seen_attempts if e[2] == "503"]
+        nonces_200 = [e[0] for e in seen_attempts if e[2] == "200"]
+        assert nonces_503 and nonces_200
+        assert nonces_503[0] != nonces_200[0]
+        assert {e[1] for e in seen_attempts} == {persisted_outcome}
+    finally:
+        await app2.state.callback_http_client.aclose()
+
+
+@pytest.mark.parametrize("terminal_status", [400, 401, 403, 404, 409, 422])
+async def test_worker_callback_terminal_http_status_skips_retries(
+    tmp_path: Path,
+    terminal_status: int,
+) -> None:
+    """Explicit terminal 4xx HTTP callback status marks terminal_rejected with zero retries."""
+    db_file = tmp_path / f"worker_term_{terminal_status}.sqlite3"
+    secret = "worker-terminal-http-secret-min-32-chars"
+    settings = WorkerSettings(
+        environment="local",
+        internal_hmac_secret=secret,
+        backend_internal_base_url="http://backend-internal",
+        worker_outbox_db_path=str(db_file),
+        worker_outbox_poll_interval_seconds=0.05,
+        worker_outbox_max_delivery_attempts=5,
+        worker_callback_max_attempts=3,
+        worker_callback_retry_base_seconds=0.01,
+    )
+    calls = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == settings.worker_callback_path:
+            calls += 1
+            return httpx.Response(terminal_status)
+        return httpx.Response(200)
+
+    app = create_worker_app(settings)
+    app.state.callback_http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    req_body = json.dumps(
+        {
+            "job_id": str(uuid4()),
+            "attempt_number": 1,
+            "external_execution_id": f"exec-term-{terminal_status}",
+            "sources": [
+                {
+                    "source_id": str(uuid4()),
+                    "filename": "notes.txt",
+                    "content_type": "text/plain",
+                    "content_base64": base64.b64encode(b"Uji terminal").decode("ascii"),
+                }
+            ],
+            "deliver_callback": True,
+            "async_execution": True,
+        }
+    ).encode("utf-8")
+
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://worker"
+            ) as ac:
+                res = await ac.post(
+                    "/api/v1/internal/normalize",
+                    content=req_body,
+                    headers=_signed_headers(
+                        secret=secret, path="/api/v1/internal/normalize", raw_body=req_body
+                    ),
+                )
+                assert res.status_code == 202
+                await asyncio.wait_for(app.state.all_executions_done.wait(), timeout=2.0)
+            await asyncio.sleep(0.08)
+
+        assert calls == 1
+        with sqlite3.connect(db_file) as conn:
+            row = conn.execute(
+                "SELECT status, last_status_code, delivery_attempts FROM worker_callback_outbox"
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "terminal_rejected"
+            assert row[1] == terminal_status
+            assert row[2] == 1
+    finally:
+        await app.state.callback_http_client.aclose()
+
+
+async def test_worker_callback_retryable_status_exhausts_after_max_delivery_attempts(
+    tmp_path: Path,
+) -> None:
+    """Retryable 429/503 statuses rotate fresh nonces per attempt up to terminal_expired."""
+    db_file = tmp_path / "worker_retry_exhaust.sqlite3"
+    secret = "worker-retry-exhaust-secret-min-32-chars"
+    settings = WorkerSettings(
+        environment="local",
+        internal_hmac_secret=secret,
+        backend_internal_base_url="http://backend-internal",
+        worker_outbox_db_path=str(db_file),
+        worker_outbox_poll_interval_seconds=0.02,
+        worker_outbox_retry_base_seconds=0.01,
+        worker_outbox_retry_max_seconds=0.05,
+        worker_outbox_max_delivery_attempts=3,
+        worker_callback_max_attempts=1,
+        worker_callback_retry_base_seconds=0.01,
+    )
+    seen_nonces: list[str] = []
+    exhausted_event = asyncio.Event()
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == settings.worker_callback_path:
+            seen_nonces.append(request.headers["X-Internal-Event-Id"])
+            if len(seen_nonces) >= 3:
+                exhausted_event.set()
+            return httpx.Response(429)
+        return httpx.Response(200)
+
+    app = create_worker_app(settings)
+    app.state.callback_http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    req_body = json.dumps(
+        {
+            "job_id": str(uuid4()),
+            "attempt_number": 1,
+            "external_execution_id": "exec-exhaust-1",
+            "sources": [
+                {
+                    "source_id": str(uuid4()),
+                    "filename": "notes.txt",
+                    "content_type": "text/plain",
+                    "content_base64": base64.b64encode(b"Uji retryable").decode("ascii"),
+                }
+            ],
+            "deliver_callback": True,
+            "async_execution": True,
+        }
+    ).encode("utf-8")
+
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://worker"
+            ) as ac:
+                res = await ac.post(
+                    "/api/v1/internal/normalize",
+                    content=req_body,
+                    headers=_signed_headers(
+                        secret=secret, path="/api/v1/internal/normalize", raw_body=req_body
+                    ),
+                )
+                assert res.status_code == 202
+                await asyncio.wait_for(app.state.all_executions_done.wait(), timeout=2.0)
+
+            await asyncio.wait_for(exhausted_event.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+
+        assert len(seen_nonces) == 3
+        assert len(set(seen_nonces)) == 3
+        with sqlite3.connect(db_file) as conn:
+            row = conn.execute(
+                "SELECT status, delivery_attempts FROM worker_callback_outbox"
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "terminal_expired"
+            assert row[1] == 3
+    finally:
+        await app.state.callback_http_client.aclose()
+
+
+async def test_worker_shutdown_and_pre_persist_interruption_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown grace cancels pre-persist tasks cleanly without phantom callbacks or tasks."""
+    import worker_app.main as worker_main
+
+    db_file = tmp_path / "worker_pre_persist_crash.sqlite3"
+    secret = "worker-pre-persist-hmac-secret-min-32chars"
+    settings = WorkerSettings(
+        environment="local",
+        internal_hmac_secret=secret,
+        backend_internal_base_url="http://backend-internal",
+        worker_outbox_db_path=str(db_file),
+        worker_shutdown_grace_seconds=0.05,
+        worker_heartbeat_interval_seconds=2.0,
+        worker_job_timeout_seconds=5.0,
+    )
+    app = create_worker_app(settings)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_norm = worker_main.normalize_file_bytes
+    callback_calls = 0
+
+    def _slow_norm(**kwargs: object):
+        entered.set()
+        release.wait(timeout=2.0)
+        return real_norm(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(worker_main, "normalize_file_bytes", _slow_norm)
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal callback_calls
+        if request.url.path == settings.worker_callback_path:
+            callback_calls += 1
+        return httpx.Response(200, json={"success": True})
+
+    app.state.callback_http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    req_body = json.dumps(
+        {
+            "job_id": str(uuid4()),
+            "attempt_number": 1,
+            "external_execution_id": "exec-pre-persist",
+            "sources": [
+                {
+                    "source_id": str(uuid4()),
+                    "filename": "notes.txt",
+                    "content_type": "text/plain",
+                    "content_base64": base64.b64encode(b"Interruption before persist").decode(
+                        "ascii"
+                    ),
+                }
+            ],
+            "deliver_callback": True,
+            "async_execution": True,
+        }
+    ).encode("utf-8")
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://worker") as ac,
+        ):
+            r = await ac.post(
+                "/api/v1/internal/normalize",
+                content=req_body,
+                headers=_signed_headers(
+                    secret=secret, path="/api/v1/internal/normalize", raw_body=req_body
+                ),
+            )
+            assert r.status_code == 202
+            assert await asyncio.to_thread(entered.wait, 2.0) is True
+            # Exiting lifespan before normalize finishes -> shuts down & aborts pre-persist!
+
+        assert app.state.shutting_down is True
+        assert app.state.background_execution_tasks == set()
+        assert callback_calls == 0
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://worker"
+        ) as ac_post:
+            r_shut = await ac_post.post(
+                "/api/v1/internal/normalize",
+                content=req_body,
+                headers=_signed_headers(
+                    secret=secret, path="/api/v1/internal/normalize", raw_body=req_body
+                ),
+            )
+            assert r_shut.status_code == 503
+
+        with sqlite3.connect(db_file) as conn:
+            count_rows = conn.execute("SELECT COUNT(*) FROM worker_callback_outbox").fetchone()[0]
+            assert count_rows == 0
+    finally:
+        release.set()
+        await app.state.callback_http_client.aclose()

@@ -1,20 +1,21 @@
 """FastAPI dependency providers for auth, DB sessions, rate limiting, and stub services."""
 
-from typing import Annotated
+from typing import Annotated, cast
 
 import httpx
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.core.internal_auth import InMemoryReplayGuard
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import decode_access_token
-from app.db.session import get_db_session
+from app.db.session import create_session_factory, get_db_session
 from app.models.auth import User
+from app.orchestration.dispatcher import JobDispatcher, PostgresDurableJobDispatcher
 from app.services.auth import AuthService
 from app.services.credit import CreditService
 from app.services.document import DocumentService
@@ -152,16 +153,30 @@ def get_template_service(
     return TemplateService(session=session, settings=settings, storage=storage)
 
 
+def _resolve_session_factory(
+    request: Request,
+    session: AsyncSession,
+) -> async_sessionmaker[AsyncSession]:
+    """Resolve app-level session factory or bind one to the active test/request engine."""
+    for attr in ("db_session_factory", "sweeper_session_factory"):
+        existing = getattr(request.app.state, attr, None)
+        if existing is not None:
+            return cast(async_sessionmaker[AsyncSession], existing)
+    return create_session_factory(cast(AsyncEngine, session.bind))
+
+
 def get_internal_workflow_service(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
     replay_guard: Annotated[InMemoryReplayGuard, Depends(get_internal_replay_guard)],
 ) -> InternalWorkflowService:
-    """Construct InternalWorkflowService with DB session, settings, and replay guard."""
+    """Construct InternalWorkflowService with DB session, factory, settings, and replay guard."""
     return InternalWorkflowService(
         session=session,
         settings=settings,
         replay_guard=replay_guard,
+        session_factory=_resolve_session_factory(request, session),
     )
 
 
@@ -188,6 +203,30 @@ def get_n8n_http_client(request: Request) -> httpx.AsyncClient | None:
     """Return optional n8n AsyncClient bound on app.state (used in ASGI/integration tests)."""
     client = getattr(request.app.state, "n8n_http_client", None)
     return client if isinstance(client, httpx.AsyncClient) else None
+
+
+def get_job_dispatcher(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    storage: Annotated[ObjectStorageService, Depends(get_object_storage)],
+    replay_guard: Annotated[InMemoryReplayGuard, Depends(get_internal_replay_guard)],
+    gemini_provider: Annotated[GeminiProvider, Depends(get_gemini_provider)],
+    worker_http_client: Annotated[httpx.AsyncClient | None, Depends(get_worker_http_client)],
+    n8n_http_client: Annotated[httpx.AsyncClient | None, Depends(get_n8n_http_client)],
+) -> JobDispatcher:
+    """Provide the authoritative PostgreSQL durable job dispatcher for internal scheduler routes."""
+    loopback = getattr(request.app.state, "loopback_client", None)
+    return PostgresDurableJobDispatcher(
+        session_factory=_resolve_session_factory(request, session),
+        settings=settings,
+        storage=storage,
+        replay_guard=replay_guard,
+        gemini_provider=gemini_provider,
+        loopback_client=loopback if isinstance(loopback, httpx.AsyncClient) else None,
+        worker_http_client=worker_http_client,
+        n8n_http_client=n8n_http_client,
+    )
 
 
 async def get_current_user(

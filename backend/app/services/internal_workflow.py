@@ -1,5 +1,6 @@
 """Internal signed source-bundle retrieval, worker/workflow callbacks, and usage service (M6)."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -13,7 +14,9 @@ from uuid import UUID, uuid4
 import httpx
 from docx_engine import DocxTemplateError, render_meeting_minutes_docx
 from pydantic import ValidationError
-from sqlalchemy import case, func, select
+from sqlalchemy import case, delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -41,6 +44,7 @@ from app.models.document import (
     DocumentArtifact,
     DocumentSource,
     DocumentVersion,
+    InternalRequestNonce,
     Job,
     JobAttempt,
     TemplateVersion,
@@ -53,6 +57,7 @@ from app.orchestration.base import (
     WorkflowInputReference,
     WorkflowOrchestrator,
 )
+from app.orchestration.lease_heartbeat import LeaseAbortSignal, run_with_attempt_heartbeat
 from app.orchestration.n8n_adapter import N8NWorkflowAdapter
 from app.orchestration.python_adapter import DirectWorkflowBridge, PythonWorkflowAdapter
 from app.schemas.ai import (
@@ -381,6 +386,32 @@ class _SessionDirectWorkflowBridge:
                 event_id=request_nonce,
             )
 
+    async def renew_lease(
+        self,
+        *,
+        job_id: UUID,
+        attempt_number: int,
+        external_execution_id: str,
+    ) -> bool:
+        async with self._session_factory() as session:
+            svc = InternalWorkflowService(
+                session=session,
+                settings=self._settings,
+                replay_guard=self._replay_guard,
+                session_factory=self._session_factory,
+            )
+            try:
+                await svc.renew_job_lease_direct(
+                    job_id=job_id,
+                    attempt_number=attempt_number,
+                    external_execution_id=external_execution_id,
+                )
+                return True
+            except AppError as exc:
+                if exc.code in ("INVALID_JOB_STATE", "NOT_FOUND"):
+                    return False
+                raise
+
 
 class InternalWorkflowService:
     """FastAPI authoritative handler for signed internal endpoints and telemetry."""
@@ -452,6 +483,78 @@ class InternalWorkflowService:
 
         return ts, cleaned_event_id
 
+    async def _verify_signed_headers_async(
+        self,
+        *,
+        method: str,
+        canonical_path: str,
+        raw_body: bytes,
+        timestamp_header: str | None,
+        event_id_header: str | None,
+        signature_header: str | None,
+    ) -> tuple[int, str]:
+        """Verify HMAC signature/timestamp and atomically record request nonce in DB (C1)."""
+        ts, cleaned_event_id = self._verify_signed_headers(
+            method=method,
+            canonical_path=canonical_path,
+            raw_body=raw_body,
+            timestamp_header=timestamp_header,
+            event_id_header=event_id_header,
+            signature_header=signature_header,
+            use_replay_guard=False,
+        )
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(
+            seconds=self._settings.internal_hmac_timestamp_tolerance_seconds + 60
+        )
+
+        async def _claim_nonce(target_session: AsyncSession) -> str | None:
+            dialect_name = target_session.get_bind().dialect.name
+            values = {
+                "nonce": cleaned_event_id,
+                "canonical_path": canonical_path,
+                "expires_at": expires_at,
+                "created_at": now,
+            }
+            if dialect_name == "postgresql":
+                stmt = (
+                    pg_insert(InternalRequestNonce)
+                    .values(**values)
+                    .on_conflict_do_nothing(index_elements=[InternalRequestNonce.nonce])
+                    .returning(InternalRequestNonce.nonce)
+                )
+            elif dialect_name == "sqlite":
+                stmt = (
+                    sqlite_insert(InternalRequestNonce)
+                    .values(**values)
+                    .on_conflict_do_nothing(index_elements=[InternalRequestNonce.nonce])
+                    .returning(InternalRequestNonce.nonce)
+                )
+            else:
+                stmt = (
+                    sqlite_insert(InternalRequestNonce)
+                    .values(**values)
+                    .on_conflict_do_nothing(index_elements=[InternalRequestNonce.nonce])
+                    .returning(InternalRequestNonce.nonce)
+                )
+            inserted = await target_session.scalar(stmt)
+            await target_session.commit()
+            return inserted
+
+        if self._session_factory is not None:
+            async with self._session_factory() as nonce_session:
+                inserted_nonce = await _claim_nonce(nonce_session)
+        else:
+            inserted_nonce = await _claim_nonce(self._session)
+
+        if inserted_nonce is None:
+            raise AppError(
+                code="CALLBACK_INVALID",
+                message="Autentikasi HMAC internal gagal atau kedaluwarsa.",
+                status_code=401,
+            )
+        return ts, cleaned_event_id
+
     async def get_source_bundle(
         self,
         *,
@@ -463,14 +566,13 @@ class InternalWorkflowService:
         job_id_header: str | None = None,
     ) -> SourceBundleResponse:
         """Serve workspace-bound normalized sources to orchestrators after signed verification."""
-        self._verify_signed_headers(
+        await self._verify_signed_headers_async(
             method="GET",
             canonical_path=canonical_path,
             raw_body=b"",
             timestamp_header=timestamp_header,
             event_id_header=event_id_header,
             signature_header=signature_header,
-            use_replay_guard=True,
         )
 
         expected_job_id: UUID | None = None
@@ -1811,9 +1913,9 @@ class InternalWorkflowService:
                         reservation_id=reservation.id,
                         document_status="review_required",
                         actor_user_id=None,
+                        commit=False,
                     )
-                else:
-                    await self._session.commit()
+                await self._session.commit()
             except IntegrityError as exc:
                 await self._session.rollback()
                 raise AppError(
@@ -2170,9 +2272,9 @@ class InternalWorkflowService:
                     workspace_id=ws_id,
                     reservation_id=reservation_to_release.id,
                     reason=f"Pelepasan reservasi akibat kegagalan ({normalized_code}).",
+                    commit=False,
                 )
-            else:
-                await self._session.commit()
+            await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()
             raise AppError(
@@ -2328,14 +2430,13 @@ class InternalWorkflowService:
         signature_header: str | None,
     ) -> InternalJobHeartbeatResponse:
         """Renew the lease of a running job attempt after signed HMAC authentication."""
-        self._verify_signed_headers(
+        await self._verify_signed_headers_async(
             method="POST",
             canonical_path=canonical_path,
             raw_body=raw_body,
             timestamp_header=timestamp_header,
             event_id_header=event_id_header,
             signature_header=signature_header,
-            use_replay_guard=True,
         )
         try:
             payload = InternalJobHeartbeatRequest.model_validate_json(raw_body)
@@ -2346,6 +2447,22 @@ class InternalWorkflowService:
                 status_code=422,
             ) from exc
 
+        return await self.renew_job_lease_direct(
+            job_id=job_id,
+            attempt_number=payload.attempt_number,
+            external_execution_id=payload.external_execution_id,
+            extend_seconds=payload.extend_seconds,
+        )
+
+    async def renew_job_lease_direct(
+        self,
+        *,
+        job_id: UUID,
+        attempt_number: int,
+        external_execution_id: str,
+        extend_seconds: int | None = None,
+    ) -> InternalJobHeartbeatResponse:
+        """Renew running job lease under canonical locks without HTTP overhead."""
         pre_doc_id = await self._session.scalar(select(Job.document_id).where(Job.id == job_id))
         if pre_doc_id is None:
             raise AppError(code="NOT_FOUND", message="Job tidak ditemukan.", status_code=404)
@@ -2370,9 +2487,9 @@ class InternalWorkflowService:
         now = datetime.now(UTC)
         if (
             job.status != "running"
-            or job.attempt_count != payload.attempt_number
+            or job.attempt_count != attempt_number
             or not job.external_execution_id
-            or job.external_execution_id != payload.external_execution_id
+            or job.external_execution_id != external_execution_id
             or (job.lease_expires_at is not None and ensure_utc(job.lease_expires_at) <= now)
         ):
             await self._session.rollback()
@@ -2382,8 +2499,8 @@ class InternalWorkflowService:
                 status_code=409,
             )
 
-        extend_seconds = payload.extend_seconds or self._settings.job_heartbeat_extend_seconds
-        new_expiry = now + timedelta(seconds=extend_seconds)
+        resolved_extend = extend_seconds or self._settings.job_heartbeat_extend_seconds
+        new_expiry = now + timedelta(seconds=resolved_extend)
         if job.lease_expires_at is not None:
             existing_expiry = ensure_utc(job.lease_expires_at)
             if existing_expiry > new_expiry:
@@ -2401,6 +2518,51 @@ class InternalWorkflowService:
             lease_expires_at=ensure_utc(new_expiry),
             last_heartbeat_at=ensure_utc(now),
         )
+
+    async def _renew_local_attempt_lease(
+        self,
+        *,
+        job_id: UUID,
+        attempt_number: int,
+        external_execution_id: str,
+        loopback_client: httpx.AsyncClient | None,
+    ) -> bool:
+        if self._session_factory is not None:
+            async with self._session_factory() as hb_session:
+                hb_svc = InternalWorkflowService(
+                    session=hb_session,
+                    settings=self._settings,
+                    replay_guard=self._replay_guard,
+                    session_factory=self._session_factory,
+                )
+                try:
+                    await hb_svc.renew_job_lease_direct(
+                        job_id=job_id,
+                        attempt_number=attempt_number,
+                        external_execution_id=external_execution_id,
+                    )
+                    return True
+                except AppError as exc:
+                    if exc.code in ("INVALID_JOB_STATE", "NOT_FOUND"):
+                        return False
+                    raise
+        if loopback_client is not None:
+            hb_path = f"{self._settings.api_v1_prefix}/internal/jobs/{job_id}/heartbeat"
+            hb_body = (
+                f'{{"attempt_number":{attempt_number},'
+                f'"external_execution_id":"{external_execution_id}"}}'
+            ).encode()
+            res = await loopback_client.post(
+                hb_path,
+                content=hb_body,
+                headers=self._signed_post_headers(
+                    canonical_path=hb_path,
+                    raw_body=hb_body,
+                    event_id=f"lochb-{uuid4()}",
+                ),
+            )
+            return res.status_code not in (404, 409)
+        return True
 
     async def dispatch_normalize_job(
         self,
@@ -2539,8 +2701,14 @@ class InternalWorkflowService:
                 worker_callback_path = (
                     f"{self._settings.api_v1_prefix}/internal/workers/callback"
                 )
+                worker_hb_path = f"{self._settings.api_v1_prefix}/internal/jobs/{job_id}/heartbeat"
                 cb_url = (
                     f"{str(loopback_client.base_url).rstrip('/')}{worker_callback_path}"
+                    if (worker_http_client is not None and loopback_client is not None)
+                    else None
+                )
+                hb_url = (
+                    f"{str(loopback_client.base_url).rstrip('/')}{worker_hb_path}"
                     if (worker_http_client is not None and loopback_client is not None)
                     else None
                 )
@@ -2558,7 +2726,9 @@ class InternalWorkflowService:
                         for src_id, fname, mime, raw_bytes in loaded_inputs
                     ],
                     "deliver_callback": True,
+                    "async_execution": True,
                     "callback_url": cb_url,
+                    "heartbeat_url": hb_url,
                 }
                 raw_req = json.dumps(worker_req, separators=(",", ":")).encode("utf-8")
                 req_headers = self._signed_post_headers(
@@ -2599,23 +2769,47 @@ class InternalWorkflowService:
                     )
                 return True
 
-            normalized_items: list[NormalizedSourceItem] = []
-            for src_id, fname, mime, raw_bytes in loaded_inputs:
-                validated = validate_uploaded_content(
-                    filename=fname,
-                    content_type=mime,
-                    data=raw_bytes,
-                    max_file_size_bytes=self._settings.max_upload_file_size_bytes,
-                    max_archive_expansion_ratio=self._settings.max_archive_expansion_ratio,
-                    max_zip_entries=self._settings.max_zip_entries,
-                )
-                normalized_items.append(
-                    NormalizedSourceItem(
-                        source_id=src_id,
-                        normalized_text=validated.extracted_text[:200_000],
-                        metadata={"normalized_by": "local_fallback", **validated.metadata},
+            abort_sig = LeaseAbortSignal()
+
+            def _local_normalize_sync() -> list[NormalizedSourceItem]:
+                items: list[NormalizedSourceItem] = []
+                for src_id, fname, mime, raw_bytes in loaded_inputs:
+                    abort_sig.check_not_aborted()
+                    validated = validate_uploaded_content(
+                        filename=fname,
+                        content_type=mime,
+                        data=raw_bytes,
+                        max_file_size_bytes=self._settings.max_upload_file_size_bytes,
+                        max_archive_expansion_ratio=self._settings.max_archive_expansion_ratio,
+                        max_zip_entries=self._settings.max_zip_entries,
                     )
-                )
+                    abort_sig.check_not_aborted()
+                    items.append(
+                        NormalizedSourceItem(
+                            source_id=src_id,
+                            normalized_text=validated.extracted_text[:200_000],
+                            metadata={"normalized_by": "local_fallback", **validated.metadata},
+                        )
+                    )
+                return items
+
+            hb_interval = min(
+                10.0,
+                max(0.05, float(self._settings.job_lease_ttl_seconds) / 3.0),
+            )
+            normalized_items, lease_lost = await run_with_attempt_heartbeat(
+                interval_seconds=hb_interval,
+                renew_fn=lambda: self._renew_local_attempt_lease(
+                    job_id=job_id,
+                    attempt_number=attempt_num,
+                    external_execution_id=exec_id,
+                    loopback_client=loopback_client,
+                ),
+                work_fn=lambda: asyncio.to_thread(_local_normalize_sync),
+                abort_signal=abort_sig,
+            )
+            if lease_lost or normalized_items is None:
+                return True
 
             cb_payload = WorkerCallbackRequest(
                 job_id=job_id,
@@ -2786,6 +2980,7 @@ class InternalWorkflowService:
                 source_bundle_id=ai_job.source_bundle_id,
                 retrieval_endpoint=f"{api_prefix}/internal/source-bundles/{ai_job.source_bundle_id}",
             ),
+            heartbeat_endpoint=f"{api_prefix}/internal/jobs/{ai_job.id}/heartbeat",
             callback_endpoint=f"{api_prefix}/internal/workflows/callback",
             issued_at=now,
         )
@@ -3007,9 +3202,23 @@ class InternalWorkflowService:
             select(Workspace).where(Workspace.id == document.workspace_id)
         )
 
+        artifact_filename = build_artifact_filename(
+            document.title,
+            target_ver.version_number,
+        )
+        attempt_output_key = storage.build_artifact_key(
+            workspace_id=document.workspace_id,
+            document_id=document.id,
+            job_id=render_job.id,
+            filename=artifact_filename,
+            attempt_number=attempt_num,
+            execution_tag=exec_id,
+        )
+
         render_job.status = "running"
         render_job.attempt_count = attempt_num
         render_job.external_execution_id = exec_id
+        render_job.expected_output_object_key = attempt_output_key
         render_job.started_at = render_job.started_at or now
         render_job.last_heartbeat_at = now
         render_job.lease_expires_at = now + lease_ttl
@@ -3026,6 +3235,7 @@ class InternalWorkflowService:
                 safe_metadata={
                     "job_type": "docx_render",
                     "provider": render_job.workflow_provider,
+                    "output_object_key": attempt_output_key,
                 },
             )
         )
@@ -3085,9 +3295,11 @@ class InternalWorkflowService:
                     base_origin = str(loopback_client.base_url).rstrip("/")
                     endpoint_api_base = f"{base_origin}{self._settings.api_v1_prefix}"
                     cb_url: str | None = f"{endpoint_api_base}/internal/workers/callback"
+                    hb_url: str | None = f"{endpoint_api_base}/internal/jobs/{job_id}/heartbeat"
                 else:
                     endpoint_api_base = self._settings.get_storage_endpoint_base_url().rstrip("/")
                     cb_url = None
+                    hb_url = None
 
                 ranged_intent = build_signed_ranged_upload_url(
                     object_key=expected_output_key,
@@ -3095,7 +3307,7 @@ class InternalWorkflowService:
                     max_bytes=self._settings.max_upload_file_size_bytes,
                     signing_secret=self._settings.internal_hmac_secret,
                     endpoint_base_url=endpoint_api_base,
-                    ttl_seconds=300,
+                    ttl_seconds=min(300, max(5, self._settings.job_lease_ttl_seconds)),
                 )
                 worker_req = {
                     "job_id": str(job_id),
@@ -3108,7 +3320,9 @@ class InternalWorkflowService:
                     "output_object_key": expected_output_key,
                     "upload_url": ranged_intent.upload_url,
                     "deliver_callback": True,
+                    "async_execution": True,
                     "callback_url": cb_url,
+                    "heartbeat_url": hb_url,
                 }
                 raw_req = json.dumps(worker_req, separators=(",", ":")).encode("utf-8")
                 req_headers = self._signed_post_headers(
@@ -3149,18 +3363,42 @@ class InternalWorkflowService:
                     )
                 return True
 
-            rendered = render_meeting_minutes_docx(
-                template_bytes=stored_tpl.content,
-                mapping=mapping_dict,
-                structured_content=structured_content,
-                document_metadata=document_metadata,
-                max_file_size_bytes=self._settings.max_upload_file_size_bytes,
-                max_archive_expansion_ratio=self._settings.max_archive_expansion_ratio,
-                max_zip_entries=self._settings.max_zip_entries,
+            render_abort = LeaseAbortSignal()
+
+            def _local_render_sync() -> bytes:
+                out = render_meeting_minutes_docx(
+                    template_bytes=stored_tpl.content,
+                    mapping=mapping_dict,
+                    structured_content=structured_content,
+                    document_metadata=document_metadata,
+                    max_file_size_bytes=self._settings.max_upload_file_size_bytes,
+                    max_archive_expansion_ratio=self._settings.max_archive_expansion_ratio,
+                    max_zip_entries=self._settings.max_zip_entries,
+                    cancel_check=render_abort.check_not_aborted,
+                )
+                render_abort.check_not_aborted()
+                return out.docx_bytes
+
+            hb_interval = min(
+                10.0,
+                max(0.05, float(self._settings.job_lease_ttl_seconds) / 3.0),
             )
+            rendered_bytes, render_lease_lost = await run_with_attempt_heartbeat(
+                interval_seconds=hb_interval,
+                renew_fn=lambda: self._renew_local_attempt_lease(
+                    job_id=job_id,
+                    attempt_number=attempt_num,
+                    external_execution_id=exec_id,
+                    loopback_client=loopback_client,
+                ),
+                work_fn=lambda: asyncio.to_thread(_local_render_sync),
+                abort_signal=render_abort,
+            )
+            if render_lease_lost or rendered_bytes is None or render_abort.aborted:
+                return True
             storage.put_object(
                 object_key=expected_output_key,
-                content=rendered.docx_bytes,
+                content=rendered_bytes,
                 content_type=DOCX_CONTENT_TYPE,
             )
             cb_payload = WorkerCallbackRequest(
@@ -3348,6 +3586,37 @@ class InternalWorkflowService:
             dispatched_job_ids=dispatched_ids,
         )
 
+    async def parse_signed_dispatch_request(
+        self,
+        *,
+        raw_body: bytes,
+        canonical_path: str,
+        timestamp_header: str | None,
+        event_id_header: str | None,
+        signature_header: str | None,
+    ) -> InternalJobDispatchRequest:
+        """Verify signed scheduler auth + durable nonce and parse dispatch payload."""
+        await self._verify_signed_headers_async(
+            method="POST",
+            canonical_path=canonical_path,
+            raw_body=raw_body,
+            timestamp_header=timestamp_header,
+            event_id_header=event_id_header,
+            signature_header=signature_header,
+        )
+        try:
+            return (
+                InternalJobDispatchRequest.model_validate_json(raw_body)
+                if raw_body.strip()
+                else InternalJobDispatchRequest()
+            )
+        except (ValidationError, ValueError) as exc:
+            raise AppError(
+                code="VALIDATION_ERROR",
+                message="Payload permintaan dispatch internal tidak valid.",
+                status_code=422,
+            ) from exc
+
     async def handle_internal_dispatch_request(
         self,
         *,
@@ -3363,27 +3632,13 @@ class InternalWorkflowService:
         n8n_http_client: httpx.AsyncClient | None = None,
     ) -> InternalJobDispatchResponse:
         """Verify signed scheduler auth and dispatch queued due jobs."""
-        self._verify_signed_headers(
-            method="POST",
-            canonical_path=canonical_path,
+        payload = await self.parse_signed_dispatch_request(
             raw_body=raw_body,
+            canonical_path=canonical_path,
             timestamp_header=timestamp_header,
             event_id_header=event_id_header,
             signature_header=signature_header,
-            use_replay_guard=True,
         )
-        try:
-            payload = (
-                InternalJobDispatchRequest.model_validate_json(raw_body)
-                if raw_body.strip()
-                else InternalJobDispatchRequest()
-            )
-        except (ValidationError, ValueError) as exc:
-            raise AppError(
-                code="VALIDATION_ERROR",
-                message="Payload permintaan dispatch internal tidak valid.",
-                status_code=422,
-            ) from exc
 
         return await self.dispatch_due_jobs(
             limit=payload.limit,
@@ -3393,6 +3648,37 @@ class InternalWorkflowService:
             worker_http_client=worker_http_client,
             n8n_http_client=n8n_http_client,
         )
+
+    async def parse_signed_reconcile_request(
+        self,
+        *,
+        raw_body: bytes,
+        canonical_path: str,
+        timestamp_header: str | None,
+        event_id_header: str | None,
+        signature_header: str | None,
+    ) -> InternalJobReconcileRequest:
+        """Verify signed scheduler auth + durable nonce and parse reconcile payload."""
+        await self._verify_signed_headers_async(
+            method="POST",
+            canonical_path=canonical_path,
+            raw_body=raw_body,
+            timestamp_header=timestamp_header,
+            event_id_header=event_id_header,
+            signature_header=signature_header,
+        )
+        try:
+            return (
+                InternalJobReconcileRequest.model_validate_json(raw_body)
+                if raw_body.strip()
+                else InternalJobReconcileRequest()
+            )
+        except (ValidationError, ValueError) as exc:
+            raise AppError(
+                code="VALIDATION_ERROR",
+                message="Payload permintaan rekonsiliasi internal tidak valid.",
+                status_code=422,
+            ) from exc
 
     async def handle_internal_reconcile_request(
         self,
@@ -3404,27 +3690,13 @@ class InternalWorkflowService:
         signature_header: str | None,
     ) -> InternalJobReconcileResponse:
         """Verify signed scheduler auth and sweep expired job leases and reservations."""
-        self._verify_signed_headers(
-            method="POST",
-            canonical_path=canonical_path,
+        payload = await self.parse_signed_reconcile_request(
             raw_body=raw_body,
+            canonical_path=canonical_path,
             timestamp_header=timestamp_header,
             event_id_header=event_id_header,
             signature_header=signature_header,
-            use_replay_guard=True,
         )
-        try:
-            payload = (
-                InternalJobReconcileRequest.model_validate_json(raw_body)
-                if raw_body.strip()
-                else InternalJobReconcileRequest()
-            )
-        except (ValidationError, ValueError) as exc:
-            raise AppError(
-                code="VALIDATION_ERROR",
-                message="Payload permintaan rekonsiliasi internal tidak valid.",
-                status_code=422,
-            ) from exc
 
         return await self.reconcile_jobs_and_reservations(limit=payload.limit)
 
@@ -3525,6 +3797,11 @@ class InternalWorkflowService:
             job_liveness_checker=DbJobLivenessChecker(),
         )
         released_count += len(expired_reservations)
+
+        await self._session.execute(
+            delete(InternalRequestNonce).where(InternalRequestNonce.expires_at < current_time)
+        )
+        await self._session.commit()
 
         return InternalJobReconcileResponse(
             expired_leases_checked=checked_count,

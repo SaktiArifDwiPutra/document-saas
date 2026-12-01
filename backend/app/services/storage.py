@@ -353,8 +353,10 @@ class ObjectStorageService(Protocol):
         document_id: UUID,
         job_id: UUID,
         filename: str,
+        attempt_number: int | None = None,
+        execution_tag: str | None = None,
     ) -> str:
-        """Construct a deterministic job-bound rendered artifact object key."""
+        """Construct a deterministic job-bound (and optionally attempt-scoped) artifact key."""
         ...
 
     def verify_artifact_key(
@@ -475,8 +477,21 @@ class _BaseKeyValidationMixin:
         document_id: UUID,
         job_id: UUID,
         filename: str,
+        attempt_number: int | None = None,
+        execution_tag: str | None = None,
     ) -> str:
         clean = sanitize_filename(filename)
+        if attempt_number is not None:
+            safe_tag = re.sub(r"[^A-Za-z0-9_-]", "", (execution_tag or "")[-12:])
+            prefix = f"a{attempt_number}_{safe_tag}_" if safe_tag else f"a{attempt_number}_"
+            max_clean_len = max(16, _MAX_SEGMENT_LENGTH - len(prefix))
+            if len(clean) > max_clean_len:
+                stem, dot, ext = clean.rpartition(".")
+                if dot and len(ext) <= 10:
+                    clean = f"{stem[: max_clean_len - len(ext) - 1]}.{ext}"
+                else:
+                    clean = clean[:max_clean_len]
+            clean = f"{prefix}{clean}"
         return f"workspaces/{workspace_id}/documents/{document_id}/artifacts/{job_id}/{clean}"
 
     def verify_artifact_key(

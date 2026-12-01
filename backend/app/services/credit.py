@@ -489,6 +489,7 @@ class CreditService:
         reservation_id: UUID,
         document_status: str,
         actor_user_id: UUID | None = None,
+        commit: bool = True,
     ) -> CreditReservation:
         """Commit reserved credits only after a valid AI draft reaches review_required."""
         if document_status != "review_required":
@@ -520,6 +521,10 @@ class CreditService:
                 status_code=404,
             )
         if reservation.status == "committed":
+            if commit:
+                await self._session.commit()
+            else:
+                await self._session.flush()
             return reservation
         if reservation.status != "reserved":
             await self._session.rollback()
@@ -556,7 +561,10 @@ class CreditService:
             resource_id=str(reservation.id),
             metadata={"amount": reservation.amount},
         )
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
         return reservation
 
     async def release_reservation(
@@ -566,6 +574,7 @@ class CreditService:
         reservation_id: UUID,
         reason: str = "Pelepasan reservasi kredit.",
         actor_user_id: UUID | None = None,
+        commit: bool = True,
     ) -> CreditReservation:
         """Idempotently release an active reservation back to available_balance."""
         now = datetime.now(UTC)
@@ -587,6 +596,10 @@ class CreditService:
                 status_code=404,
             )
         if reservation.status in ("released", "expired"):
+            if commit:
+                await self._session.commit()
+            else:
+                await self._session.flush()
             return reservation
         if reservation.status != "reserved":
             await self._session.rollback()
@@ -624,7 +637,10 @@ class CreditService:
             resource_id=str(reservation.id),
             metadata={"amount": reservation.amount},
         )
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
         return reservation
 
     async def refund_reservation(
@@ -842,7 +858,8 @@ class CreditService:
             )
             reconciled_ids.append(reservation.id)
 
-        if reconciled_ids:
+        if candidates:
+            # Always end any FOR UPDATE inspections cleanly so row locks never outlive the pass.
             await self._session.commit()
         return reconciled_ids
 

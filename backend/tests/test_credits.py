@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -700,6 +701,166 @@ async def test_concurrent_credit_reservations_and_commits_on_pg(
             assert commit_txs[0].amount == -3
             credit_svc = CreditService(session=session, settings=settings)
             assert await credit_svc.verify_wallet_reconciliation(workspace_id=ws_id) is True
+
+        # Scenario 7: 6 concurrent release_reservation calls on succeeded[1] release once cleanly.
+        release_barrier = asyncio.Barrier(6)
+        release_target_id = succeeded[1].id
+
+        async def try_release() -> str:
+            async with session_factory() as session:
+                await release_barrier.wait()
+                svc = CreditService(session=session, settings=settings)
+                released = await svc.release_reservation(
+                    workspace_id=ws_id,
+                    reservation_id=release_target_id,
+                    reason="pg16_concurrent_release_test",
+                    actor_user_id=user_id,
+                )
+                return released.status
+
+        release_statuses = await asyncio.gather(*[try_release() for _ in range(6)])
+        assert release_statuses == ["released"] * 6
+
+        async with session_factory() as session:
+            wallet = await session.scalar(
+                select(CreditWallet).where(CreditWallet.workspace_id == ws_id)
+            )
+            assert wallet is not None
+            assert wallet.available_balance == 3
+            assert wallet.reserved_balance == 4
+            release_txs = (
+                await session.scalars(
+                    select(CreditTransaction).where(
+                        CreditTransaction.workspace_id == ws_id,
+                        CreditTransaction.transaction_type == "release",
+                    )
+                )
+            ).all()
+            assert len(release_txs) == 1
+            assert release_txs[0].amount == 0
+            credit_svc = CreditService(session=session, settings=settings)
+            assert await credit_svc.verify_wallet_reconciliation(workspace_id=ws_id) is True
     finally:
         await engine.dispose()
+
+
+def _wrap_credit_wallet_for_update_barrier(
+    session: AsyncSession,
+    barrier: asyncio.Barrier,
+) -> None:
+    """Synchronize two independent sessions right before locking CreditWallet FOR UPDATE."""
+    orig_scalar = session.scalar
+    fired = False
+
+    async def _barrier_scalar(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fired
+        if (
+            not fired
+            and getattr(statement, "_for_update_arg", None) is not None
+            and any(
+                getattr(frm, "name", None) == "credit_wallets"
+                for frm in getattr(statement, "get_final_froms", lambda: ())()
+            )
+        ):
+            fired = True
+            await asyncio.wait_for(barrier.wait(), timeout=10.0)
+        return await orig_scalar(statement, *args, **kwargs)
+
+    session.scalar = _barrier_scalar  # type: ignore[method-assign]
+
+
+async def test_pg16_release_vs_reconcile_stale_reservations_race(
+    pg_credit_db_url: str,
+) -> None:
+    """Direct PG16 race between release_reservation() and reconcile_stale_reservations()."""
+    settings = Settings(
+        environment="test",
+        database_url=pg_credit_db_url,
+        internal_hmac_secret="pg-credit-rel-rec-hmac-secret-min-32-chars",
+        jwt_secret_key="pg-credit-rel-rec-jwt-secret-min-32-chars",
+        beta_complimentary_credits=10,
+        rate_limit_register_ip_max=100,
+    )
+    engine = create_engine(pg_credit_db_url)
+    session_factory = create_session_factory(engine)
+    email_service = StubEmailService()
+    rate_limiter = SlidingWindowRateLimiter()
+
+    async def override_get_db_session() -> AsyncIterator[AsyncSession]:
+        async with session_factory() as session:
+            yield session
+
+    app = create_app(settings)
+    app.dependency_overrides[get_db_session] = override_get_db_session
+    app.dependency_overrides[get_email_service] = lambda: email_service
+    app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
+
+    try:
+        _, user_id, ws_id = await _register_and_get_personal_ws(
+            app, email="pg-rel-rec@example.com", display_name="PG Rel Rec"
+        )
+        expired_at = datetime.now(UTC) - timedelta(seconds=60)
+        async with session_factory() as s:
+            svc = CreditService(session=s, settings=settings)
+            reservation = await svc.reserve_credits(
+                workspace_id=ws_id,
+                amount=3,
+                idempotency_key="pg-rel-rec-res-1",
+                job_id=None,
+                created_by_user_id=user_id,
+            )
+            res_row = await s.get(CreditReservation, reservation.id)
+            assert res_row is not None
+            res_row.expires_at = expired_at
+            await s.commit()
+
+        # Barrier forces both independent sessions to contend on CreditWallet FOR UPDATE together.
+        race_barrier = asyncio.Barrier(2)
+
+        async def _run_release() -> str:
+            async with session_factory() as sa:
+                _wrap_credit_wallet_for_update_barrier(sa, race_barrier)
+                released = await CreditService(session=sa, settings=settings).release_reservation(
+                    workspace_id=ws_id,
+                    reservation_id=reservation.id,
+                    reason="pg16_direct_release_race",
+                    actor_user_id=user_id,
+                )
+                return released.status
+
+        async def _run_reconcile() -> list[UUID]:
+            async with session_factory() as sb:
+                _wrap_credit_wallet_for_update_barrier(sb, race_barrier)
+                return await CreditService(
+                    session=sb, settings=settings
+                ).reconcile_stale_reservations(workspace_id=ws_id, now=datetime.now(UTC))
+
+        rel_status, rec_ids = await asyncio.gather(_run_release(), _run_reconcile())
+        assert rel_status in ("released", "expired")
+        assert rec_ids in ([], [reservation.id])
+
+        async with session_factory() as s:
+            wallet = await s.scalar(select(CreditWallet).where(CreditWallet.workspace_id == ws_id))
+            assert wallet is not None
+            assert wallet.available_balance == 10
+            assert wallet.reserved_balance == 0
+            final_res = await s.get(CreditReservation, reservation.id)
+            assert final_res is not None
+            assert final_res.status in ("released", "expired")
+            rel_txs = (
+                await s.scalars(
+                    select(CreditTransaction).where(
+                        CreditTransaction.workspace_id == ws_id,
+                        CreditTransaction.transaction_type == "release",
+                    )
+                )
+            ).all()
+            assert len(rel_txs) == 1
+            assert rel_txs[0].amount == 0
+            assert await CreditService(session=s, settings=settings).verify_wallet_reconciliation(
+                workspace_id=ws_id
+            ) is True
+    finally:
+        await engine.dispose()
+
 
